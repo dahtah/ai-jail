@@ -14,8 +14,9 @@
 # sandbox as MISTRAL_API_KEY:
 #   1. an existing MISTRAL_API_KEY in the host environment
 #   2. ~/.vibe/.env (vibe reads it itself inside the sandbox)
-#   3. the GNOME keyring (read on the host, before entering the sandbox;
-#      --no-keyring skips this)
+#   3. the system keyring — vibe's own entry, service "ai.mistral.vibe"
+#      (legacy "vibe"), account "MISTRAL_API_KEY" — read on the host before
+#      entering the sandbox; --no-keyring skips this
 # The keyring is never exposed to the sandbox — only the single key is.
 #
 # By default the agent is told it is jailed: vibe reads ~/.vibe/AGENTS.md as
@@ -153,28 +154,94 @@ fi
 
 # ---- API key resolution -----------------------------------------------------
 
-# Read the MISTRAL_API_KEY from the GNOME keyring (vibe's own storage:
-# the Python keyring library with service ai.mistral.vibe). Runs on the
-# host; the sandbox never sees the keyring, only the key.
+# Read the MISTRAL_API_KEY from the system keyring. This is vibe's own
+# storage: the python-keyring library with service "ai.mistral.vibe" and
+# account "MISTRAL_API_KEY" ("vibe" is the legacy service name). Runs on
+# the host; the sandbox never sees the keyring, only the key.
+#
+# Lookup order:
+#   1. secret-tool (libsecret-tools; no python deps)
+#   2. the keyring library via the vibe venv's own python — the exact
+#      backend vibe itself uses, so it handles SecretService/KWallet/macOS
+#      Keychain and locked-collection unlock prompts the same way
+#   3. system python3 (keyring lib if present, else a raw secretstorage scan)
+# Note: the system python3 usually has neither module; the venv python does.
+# A locked keyring may show an unlock dialog — allow up to 60s like vibe.
 keyring_key() {
-    python3 - <<'PYEOF' 2>/dev/null
+    local svc k py out errf rc
+    if command -v secret-tool >/dev/null 2>&1; then
+        for svc in ai.mistral.vibe vibe; do
+            k="$(secret-tool lookup service "$svc" username MISTRAL_API_KEY 2>/dev/null)" || k=""
+            if [ -n "$k" ]; then printf '%s\n' "$k"; return 0; fi
+        done
+    fi
+    py=""
+    if [ -n "${VENV_ROOT:-}" ] && [ -x "$VENV_ROOT/bin/python3" ]; then
+        py="$VENV_ROOT/bin/python3"
+    elif command -v python3 >/dev/null 2>&1; then
+        py="python3"
+    fi
+    if [ -z "$py" ]; then
+        echo "aivibe: keyring lookup: no python3 available" >&2
+        return 1
+    fi
+    errf="$(mktemp "${TMPDIR:-/tmp}/aivibe-keyring-err.XXXXXX")"
+    local runner=("$py" -)
+    # A locked keyring may show an unlock dialog; cap the wait like vibe does.
+    if command -v timeout >/dev/null 2>&1; then
+        runner=(timeout 60 "$py" -)
+    fi
+    out="$("${runner[@]}" 2>"$errf" <<'PYEOF'
+import sys
+
+try:
+    import keyring
+except ImportError:
+    keyring = None
+
+if keyring is not None:
+    for service in ("ai.mistral.vibe", "vibe"):  # current, then legacy
+        try:
+            value = keyring.get_password(service, "MISTRAL_API_KEY")
+        except Exception as exc:
+            sys.stderr.write(f"keyring read failed for service {service!r}: {exc}\n")
+            continue
+        if value:
+            print(value)
+            raise SystemExit(0)
+    raise SystemExit(1)
+
 try:
     import secretstorage
-    bus = secretstorage.dbus_init()
-    for col in secretstorage.get_all_collections(bus):
-        if col.is_locked():
-            continue
-        for item in col.get_all_items():
-            a = item.get_attributes()
-            if a.get("service") == "ai.mistral.vibe" and a.get("username") == "MISTRAL_API_KEY":
-                s = item.get_secret().decode().strip()
-                if s:
-                    print(s)
+except ImportError:
+    sys.stderr.write("neither keyring nor secretstorage is installed for this python\n")
+    raise SystemExit(1)
+bus = secretstorage.dbus_init()
+for col in secretstorage.get_all_collections(bus):
+    if col.is_locked():
+        continue
+    for item in col.get_all_items():
+        a = item.get_attributes()
+        if a.get("service") in ("ai.mistral.vibe", "vibe") \
+                and a.get("username") == "MISTRAL_API_KEY":
+            s = item.get_secret().decode().strip()
+            if s:
+                print(s)
                 raise SystemExit(0)
-except Exception:
-    pass
 raise SystemExit(1)
 PYEOF
+)"; rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+        rm -f "$errf"
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if [ -s "$errf" ]; then
+        echo "aivibe: keyring lookup found no usable key:" >&2
+        sed 's/^/  /' "$errf" >&2
+    fi
+    rm -f "$errf"
+    return 1
 }
 
 API_KEY_ARG=""
@@ -188,11 +255,12 @@ elif [ "$NO_KEYRING" -eq 0 ]; then
     KEY="$(keyring_key || true)"
     if [ -n "$KEY" ]; then
         API_KEY_ARG="MISTRAL_API_KEY=$KEY"
-        KEY_SOURCE="GNOME keyring"
+        KEY_SOURCE="system keyring"
     fi
 fi
 if [ -z "$KEY_SOURCE" ]; then
-    echo "aivibe: no MISTRAL_API_KEY in the environment, ~/.vibe/.env, or the keyring" >&2
+    echo "aivibe: no MISTRAL_API_KEY in the environment, ~/.vibe/.env, or the" >&2
+    echo "aivibe: keyring (service ai.mistral.vibe / vibe, account MISTRAL_API_KEY)" >&2
     echo "aivibe: run 'vibe --setup' once, or export MISTRAL_API_KEY" >&2
 fi
 

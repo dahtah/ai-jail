@@ -84,9 +84,16 @@ the Mistral API key on the **host**, in this order:
 1. `MISTRAL_API_KEY` already set in the host environment;
 2. `~/.vibe/.env` (vibe reads it itself inside the sandbox; create it
    once with `vibe --setup`);
-3. the GNOME keyring — read on the host with the same attributes vibe
-   itself uses (`service: ai.mistral.vibe`), then passed into the
-   sandbox as `MISTRAL_API_KEY`.
+3. the system keyring — read on the host with the same attributes vibe
+   itself uses (python-keyring service `ai.mistral.vibe`, account
+   `MISTRAL_API_KEY`; the legacy service name `vibe` is also tried),
+   then passed into the sandbox as `MISTRAL_API_KEY`. The lookup uses
+   `secret-tool` if installed, else the `keyring` python library via
+   the vibe venv's own interpreter (the exact backend vibe uses, so
+   SecretService/KWallet/macOS Keychain and unlock prompts behave the
+   same), else a raw `secretstorage` scan with system python3. If the
+   keyring exists but cannot be read, the reason is printed instead of
+   a silent "not found".
 
 Only the single key ever enters the sandbox, which is exactly the
 credential the agent needs anyway. `--no-keyring` skips step 3.
