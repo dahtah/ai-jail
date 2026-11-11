@@ -382,9 +382,11 @@ fi
 # ---- sandbox notice (tell the agent it is jailed) ----------------------------
 # vibe reads $VIBE_HOME/AGENTS.md (~/.vibe/AGENTS.md) as user-level
 # instructions on every session, so the notice is overlaid at that exact
-# path read-only inside the jail via --map SRC:DEST. The mount exists only
-# in the sandbox: the host file is never modified, and if the host already
-# has ~/.vibe/AGENTS.md its content is concatenated in front of the notice
+# path inside the jail via --rw-map SRC:DEST (rw, not ro: an ro destination
+# is a trusted boundary in ai-jail v3 and would make --rw-map ~/.vibe be
+# dropped as overlapping it). The mount exists only in the sandbox: the
+# host file is never modified, and if the host already has
+# ~/.vibe/AGENTS.md its content is concatenated in front of the notice
 # so nothing is lost. AIVIBE_SANDBOX=1 is the machine-readable marker.
 NOTICE_FILE=""
 cleanup_notice() {
@@ -430,7 +432,11 @@ $NOTICE_NET
 - Machine-readable marker: \`AIVIBE_SANDBOX=1\` is set in the environment.
 EOS
     } > "$NOTICE_FILE"
-    JAIL_ARGS+=(--map "$NOTICE_FILE:$HOME/.vibe/AGENTS.md")
+    # rw-map, not --map: a read-only map destination is a trusted boundary in
+    # ai-jail v3, and an ro dest at ~/.vibe/AGENTS.md makes the launcher's own
+    # --rw-map ~/.vibe "overlap a read-only map destination" and get dropped
+    # entirely. As rw-maps, the deeper AGENTS.md dest simply mounts on top.
+    JAIL_ARGS+=(--rw-map "$NOTICE_FILE:$HOME/.vibe/AGENTS.md")
     JAIL_ARGS+=(--env "AIVIBE_SANDBOX=1")
 fi
 
@@ -460,7 +466,9 @@ if [ -n "${AIVIBE_KAIMON_PORT:-}" ]; then
         -m Kaimon --headless --port "$AIVIBE_KAIMON_PORT" >"$LOG" 2>&1 &
     KP=$!
     ready=""
-    for _ in $(seq 1 60); do
+    # In-jail startup (julia + Kaimon + ZMQ load) can take well over a minute;
+    # give it two minutes before declaring failure.
+    for _ in $(seq 1 120); do
         if (exec 3<>"/dev/tcp/127.0.0.1/$AIVIBE_KAIMON_PORT") 2>/dev/null; then
             ready=1
             break
@@ -469,8 +477,16 @@ if [ -n "${AIVIBE_KAIMON_PORT:-}" ]; then
         sleep 1
     done
     if [ -z "$ready" ]; then
+        # /tmp is a tmpfs inside the jail: the log vanishes at teardown and
+        # the PTY proxy can garble the tail on exit. Persist it into the
+        # project dir (read-write, shared with the host) and reset the
+        # terminal (julia/kaimon may have left it corrupted).
+        FAILLOG="$PWD/.aivibe-kaimon-error-$$.log"
+        cp "$LOG" "$FAILLOG" 2>/dev/null
+        printf '\033[0m\033[?25h\033[?1049l' >&2
         echo "aivibe: jailed Kaimon failed to start; last log lines:" >&2
         tail -5 "$LOG" >&2
+        echo "aivibe: full log saved on the host at: $FAILLOG" >&2
         cleanup
         exit 1
     fi

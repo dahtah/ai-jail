@@ -230,8 +230,10 @@ notice** into the session. vibe reads `$VIBE_HOME/AGENTS.md`
 launcher generates a notice describing the actual restrictions (private
 tmpfs `$HOME`, which host paths are mounted and read-only vs read-write,
 the network posture, that only `MISTRAL_API_KEY` is exposed, that
-`/tmp` is disposable) and overlays it at `~/.vibe/AGENTS.md` **read-only
-inside the jail** via ai-jail's `--map SRC:DEST`:
+`/tmp` is disposable) and overlays it at `~/.vibe/AGENTS.md` inside the
+jail via ai-jail's `--rw-map SRC:DEST` (read-write: an ro map destination
+is a trusted boundary in ai-jail v3 and would make the launcher's own
+`--rw-map ~/.vibe` be dropped as overlapping it):
 
 - the host `~/.vibe/AGENTS.md` is never modified — the overlay is a
   sandbox-internal mount; if the host file exists, its content is
@@ -277,7 +279,7 @@ What it does *not* give you:
 | `bwrap: loopback: Failed RTM_NEWADDR` | AppArmor userns restriction — see setup step 1. |
 | `ModuleNotFoundError: No module named 'vibe'` | Old ai-jail binding only the venv `bin/`; fixed upstream (venv-root bind), or pass `--map ~/.local/share/uv/tools/mistral-vibe` manually. |
 | ZMQ `ProcessSignaled(6)` during Kaimon start | Cold precompile inside the jail (seccomp blocks `getifaddrs`, libzmq aborts). Warm the depot: setup step 4, or `aivibe --with-kaimon` without `--skip-warm`. |
-| Kaimon `SERVER FAILED` / port never opens | Check `/tmp/kaimon-jail-<pid>.log` inside the sandbox; most often a stale host Kaimon owning the port. |
+| Kaimon `SERVER FAILED` / port never opens / "jailed Kaimon failed to start" | On failure `aivibe` copies the jail log to `.aivibe-kaimon-error-<pid>.log` in the project directory (host-visible; `/tmp` is a tmpfs inside the jail and the PTY proxy can garble the on-screen tail). Read that file. Most often: a stale host Kaimon owning the port, or a cold jail depot forcing an in-jail precompile (libzmq aborts on `getifaddrs` EPERM) — rerun without `--skip-warm` so the depot is warmed on the host first. In-jail startup can take over a minute; the readiness wait is 120s. |
 | `julia: not found` inside the jail | juliaup's launcher symlinks may hardcode a home spelling that does not exist inside the sandbox (hosts with two paths to `$HOME`). The launcher sidesteps this by invoking the version-pinned binary under `~/.julia/juliaup/julia-*/bin/julia` directly. |
 | `start_session` refuses a project | Add the project to `~/.config/kaimon/projects.json` (TUI Config tab). |
 | jailed vibe cannot reach jailed Kaimon | You are in filtered-egress mode; localhost HTTP goes through ai-jail's CONNECT bridge. Use `--with-kaimon` (implies `--network`) or fix ai-jail's `no_proxy` handling. |
