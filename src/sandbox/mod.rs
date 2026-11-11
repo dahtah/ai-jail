@@ -25,6 +25,7 @@ fn project_config_dangerous_opt_ins(
         (config.gcloud_enabled(), "gcloud credentials"),
         (config.docker_config_enabled(), "Docker config"),
         (config.kvm_enabled(), "KVM device"),
+        (config.prompt_hosts_enabled(), "Interactive host prompt"),
     ] {
         if enabled {
             items.push(name.into());
@@ -466,11 +467,18 @@ pub(crate) fn effective_mask_patterns(
         project_dir,
     );
     let local_config = project_dir.join(".ai-jail");
-    if config.hide_config_enabled()
-        && path_exists(&local_config)
+    if (config.hide_config_enabled()
+        || crate::config_store::project_has_external_policy(project_dir))
         && !masks.contains(&local_config)
     {
         masks.push(local_config);
+    }
+    // Trusted policy must never enter a jail, including with
+    // --no-hide-config or a user mask exception.
+    if let Some(store) = crate::config_store::trusted_store_root()
+        && !masks.contains(&store)
+    {
+        masks.push(store);
     }
     masks
 }
@@ -494,6 +502,58 @@ pub(crate) fn browser_state_dir(config: &Config) -> Option<PathBuf> {
                 .join(".local/share/ai-jail/browsers")
                 .join(browser),
         ),
+    }
+}
+
+pub(crate) fn hard_browser_state_dir(browser: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(session) = seatbelt::macos_session_tmpdir_path() {
+        return session.join(format!("ai-jail-browser-{browser}"));
+    }
+
+    PathBuf::from(format!("/tmp/ai-jail-browser-{browser}"))
+}
+
+pub(crate) struct BrowserProfileGuard {
+    #[cfg(target_os = "macos")]
+    hard_state: Option<PathBuf>,
+}
+
+impl Drop for BrowserProfileGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(path) = &self.hard_state
+            && let Err(error) = std::fs::remove_dir_all(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            output::warn(&format!(
+                "cannot remove ephemeral browser profile {}: {error}",
+                path.display()
+            ));
+        }
+    }
+}
+
+pub(crate) fn browser_profile_guard(config: &Config) -> BrowserProfileGuard {
+    #[cfg(target_os = "macos")]
+    {
+        let hard_state = if config.browser_profile()
+            == Some(crate::config::BrowserProfile::Hard)
+        {
+            config
+                .command
+                .first()
+                .and_then(|program| browser_basename(program))
+                .map(hard_browser_state_dir)
+        } else {
+            None
+        };
+        BrowserProfileGuard { hard_state }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = config;
+        BrowserProfileGuard {}
     }
 }
 
@@ -544,7 +604,7 @@ fn credential_ro_paths_from(
 /// Paths below `root` that must stay visible for the sandboxed command
 /// itself to start (issue #81).
 ///
-/// Resolves the command the way exec will (host `PATH` search), then walks
+/// Resolves the command the way exec will (child `PATH` search), then walks
 /// the symlink chain: every hop below `root` is collected, and for the final
 /// regular-file target its parent directory is collected so version payloads
 /// and launcher siblings resolve. Tools with needs beyond their install
@@ -559,7 +619,7 @@ pub(crate) fn command_paths_under(
     config: &Config,
     root: &Path,
 ) -> Vec<PathBuf> {
-    let path_env = std::env::var("PATH").unwrap_or_default();
+    let path_env = child_path_env(config);
     let mut paths = Vec::new();
     for executable in crate::command::executable_candidates(&config.command) {
         for path in command_paths_under_impl(executable, root, &path_env) {
@@ -571,11 +631,26 @@ pub(crate) fn command_paths_under(
     paths
 }
 
-fn command_paths_under_impl(
-    cmd: &str,
-    root: &Path,
-    path_env: &str,
-) -> Vec<PathBuf> {
+/// The `PATH` the sandboxed command is looked up on: the lockdown `PATH`
+/// under `--lockdown`, else the host's after the child's own overrides.
+pub(crate) fn child_path_env(config: &Config) -> String {
+    if config.lockdown_enabled() {
+        LOCKDOWN_PATH.to_string()
+    } else {
+        // PATH is allowlisted even without --inherit-env. Apply the same
+        // explicit overrides as the child before choosing its executable.
+        let host: Vec<_> = std::env::vars().collect();
+        crate::config::filtered_child_env(config.env_pass(), &host)
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            .unwrap_or_default()
+    }
+}
+
+/// `cmd` as exec would find it: as given when it holds a `/`, else the first
+/// executable file named `cmd` in `path_env`.
+fn find_executable(cmd: &str, path_env: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let is_executable_file = |p: &Path| {
@@ -584,24 +659,23 @@ fn command_paths_under_impl(
             .unwrap_or(false)
     };
 
-    let start = if cmd.contains('/') {
-        let p = PathBuf::from(cmd);
-        if !p.is_absolute() {
-            // Relative-with-slash resolves against the project cwd,
-            // which is always mounted.
-            return vec![];
-        }
-        p
+    if cmd.contains('/') {
+        Some(PathBuf::from(cmd))
     } else {
-        match path_env
+        path_env
             .split(':')
-            .filter(|d| !d.is_empty())
             .map(|d| Path::new(d).join(cmd))
             .find(|c| is_executable_file(c))
-        {
-            Some(p) => p,
-            None => return vec![],
-        }
+    }
+}
+
+fn command_paths_under_impl(
+    cmd: &str,
+    root: &Path,
+    path_env: &str,
+) -> Vec<PathBuf> {
+    let Some(start) = find_executable(cmd, path_env) else {
+        return vec![];
     };
 
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -611,7 +685,17 @@ fn command_paths_under_impl(
         }
     };
 
-    let mut cur = start;
+    // Relative commands and relative (including empty) PATH entries resolve
+    // against the project cwd. The entry may be mounted with the project,
+    // but a symlink can point to an otherwise hidden installation directory.
+    let mut cur = if start.is_absolute() {
+        start
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return vec![];
+        };
+        crate::config::normalize_path(&cwd.join(start))
+    };
     // Cap the walk so a symlink loop can't hang sandbox setup.
     for _ in 0..16 {
         match std::fs::read_link(&cur) {
@@ -700,7 +784,7 @@ fn devin_xdg_home(
 /// Discovery and child environment preparation may resolve a base repeatedly.
 /// Report failures once per launch, from platform_notes, without global state.
 fn devin_xdg_warnings(config: &Config) -> Vec<String> {
-    if crate::command::effective_name(&config.command) != Some("devin")
+    if !config.has_harness("devin")
         || !config.agent_state_enabled()
         || config.browser_profile().is_some()
     {
@@ -721,7 +805,7 @@ fn devin_xdg_warnings(config: &Config) -> Vec<String> {
 /// Forward physical base paths so a private home need not expose the
 /// host's symlink aliases just to let Devin find its mounted state.
 fn devin_child_env(config: &Config) -> Vec<(String, String)> {
-    if crate::command::effective_name(&config.command) != Some("devin")
+    if !config.has_harness("devin")
         || config.lockdown_enabled()
         || config.browser_profile().is_some()
     {
@@ -774,7 +858,7 @@ fn devin_installation_dir(config: &Config) -> Option<PathBuf> {
 /// Candidates only: each backend preserves its own existing validation of
 /// missing paths and symlinks. Never create directories on the host.
 fn devin_state_paths(config: &Config) -> Vec<PathBuf> {
-    if crate::command::effective_name(&config.command) != Some("devin")
+    if !config.has_harness("devin")
         || !config.agent_state_enabled()
         || config.browser_profile().is_some()
     {
@@ -786,14 +870,38 @@ fn devin_state_paths(config: &Config) -> Vec<PathBuf> {
 fn devin_candidate_paths(config: &Config) -> Vec<PathBuf> {
     let home = home_dir();
     let mut paths = Vec::new();
-    for (key, fallback, logical_top) in [
-        ("XDG_DATA_HOME", ".local/share", ".local"),
-        ("XDG_CONFIG_HOME", ".config", ".config"),
+    for (basis, key, fallback, logical_top) in [
+        (
+            crate::authority_inventory::LocationBasis::XdgData,
+            "XDG_DATA_HOME",
+            ".local/share",
+            ".local",
+        ),
+        (
+            crate::authority_inventory::LocationBasis::XdgConfig,
+            "XDG_CONFIG_HOME",
+            ".config",
+            ".config",
+        ),
     ] {
         let Some(base) = devin_xdg_home(config, key, fallback) else {
             continue;
         };
-        let path = base.join("devin");
+        let Some(state) = crate::authority_inventory::resolve_harness_state(
+            "devin",
+            basis,
+            if cfg!(target_os = "linux") {
+                crate::authority_inventory::Platform::Linux
+            } else {
+                crate::authority_inventory::Platform::Macos
+            },
+            &base,
+        )
+        .into_iter()
+        .next() else {
+            continue;
+        };
+        let path = state.path;
         let actual_top = path
             .strip_prefix(&home)
             .ok()
@@ -820,9 +928,8 @@ fn path_exists(p: &Path) -> bool {
 /// Host path of the Docker/Podman socket to expose, if any: the
 /// first candidate we can actually reach.
 ///
-/// `$DOCKER_HOST` leads because it outranks every other endpoint
-/// source in the Docker CLI's own resolution order, and rootless
-/// Docker's setup instructs exporting it. Rootless Podman keeps its
+/// `$DOCKER_HOST` leads because it outranks every other Docker endpoint.
+/// `$CONTAINER_HOST` follows for native Podman. Rootless engines keep their
 /// socket under `$XDG_RUNTIME_DIR`, while the `podman-docker` compat
 /// package symlinks `/var/run/docker.sock` to the *rootful* socket
 /// under root-only `/run/podman` — the wrong daemon, and unreachable.
@@ -834,8 +941,21 @@ fn path_exists(p: &Path) -> bool {
 /// parsing if that turns up in practice.
 pub(crate) fn docker_socket() -> Option<PathBuf> {
     let docker_host = std::env::var("DOCKER_HOST").ok();
+    let container_host = std::env::var("CONTAINER_HOST").ok();
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let home = home_dir();
+    let uid = unsafe { nix::libc::geteuid() };
+    let user_runtime = PathBuf::from(format!("/run/user/{uid}"));
     let candidates = [
         docker_host.as_deref().and_then(docker_host_socket_path),
+        container_host.as_deref().and_then(docker_host_socket_path),
+        runtime.as_ref().map(|path| path.join("docker.sock")),
+        runtime.as_ref().map(|path| path.join("podman/podman.sock")),
+        Some(home.join(".docker/run/docker.sock")),
+        Some(home.join(".colima/default/docker.sock")),
+        Some(user_runtime.join("docker.sock")),
+        Some(user_runtime.join("podman/podman.sock")),
+        Some(PathBuf::from("/run/podman/podman.sock")),
         Some(PathBuf::from("/var/run/docker.sock")),
     ];
     candidates
@@ -932,6 +1052,35 @@ pub(crate) fn discover_git_worktree_paths(
     }
 }
 
+/// Main repository root of a linked worktree rooted at `project_dir`.
+///
+/// Builds on `validate_linked_git_worktree`, so every structural check
+/// (GHSA-w976-gw52-hvx2) still applies. `Ok(None)` means `project_dir` is
+/// not a linked worktree root, or its common dir is not a `.git` directory
+/// (bare repository). `Err` means worktree metadata exists but is refused or
+/// dangling (for instance the main checkout was removed).
+pub(crate) fn main_repo_root(
+    project_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(paths) = validate_linked_git_worktree(project_dir)? else {
+        return Ok(None);
+    };
+    let common_dir = paths.common_dir;
+    if common_dir.file_name() != Some(OsStr::new(".git")) {
+        return Ok(None);
+    }
+    let Some(root) = common_dir.parent() else {
+        return Ok(None);
+    };
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    match std::fs::canonicalize(root.join(".git")) {
+        Ok(canon) if canon == common_dir => Ok(Some(root.to_path_buf())),
+        _ => Ok(None),
+    }
+}
+
 fn validate_linked_git_worktree(
     project_dir: &Path,
 ) -> Result<Option<GitWorktreePaths>, String> {
@@ -982,6 +1131,10 @@ fn validate_linked_git_worktree(
     let common_dir_canon = std::fs::canonicalize(&common_dir).map_err(|e| {
         format!("cannot resolve commondir {}: {e}", common_dir.display())
     })?;
+    let project_dir_canon =
+        std::fs::canonicalize(project_dir).map_err(|e| {
+            format!("cannot resolve project dir {}: {e}", project_dir.display())
+        })?;
     let under_worktrees = git_dir_canon
         .parent()
         .filter(|worktrees| {
@@ -995,6 +1148,24 @@ fn validate_linked_git_worktree(
              refusing to trust repository-authored worktree metadata",
             git_dir_canon.display(),
             common_dir_canon.display()
+        ));
+    }
+
+    // A real linked worktree stores its administrative directories outside
+    // the checkout. If either side contains the other, the repository can
+    // manufacture the entire circular layout itself and trick us into
+    // exposing a project ancestor (or more of the project) as host metadata.
+    // Refuse every overlap, not only the known `<project>/worktrees/...`
+    // spelling, so alternate nesting and symlink spellings fail closed.
+    let overlaps_project = |path: &Path| {
+        path.starts_with(&project_dir_canon)
+            || project_dir_canon.starts_with(path)
+    };
+    if overlaps_project(&git_dir_canon) || overlaps_project(&common_dir_canon) {
+        return Err(format!(
+            "worktree metadata overlaps project directory {}; refusing to \
+             trust repository-authored worktree metadata",
+            project_dir_canon.display()
         ));
     }
 
@@ -1105,7 +1276,7 @@ fn mise_auto_map_dirs_from(
         }
     };
 
-    push(data_override.unwrap_or_else(|| home.join(".local/share/mise")));
+    push(mise_data_dir(home, data_override));
     push(config_override.unwrap_or_else(|| home.join(".config/mise")));
 
     // The mise binary must be executable inside the sandbox for activation to
@@ -1121,6 +1292,103 @@ fn mise_auto_map_dirs_from(
     }
 
     dirs
+}
+
+/// mise's data dir: `MISE_DATA_DIR`, else `~/.local/share/mise` (the same
+/// default [`mise_auto_map_dirs`] maps).
+fn mise_data_dir(home: &Path, data_override: Option<PathBuf>) -> PathBuf {
+    data_override.unwrap_or_else(|| home.join(".local/share/mise"))
+}
+
+/// The jail-owned file to bind over mise's command-wrapper lock, and the
+/// lock's path: `(source, destination)`.
+///
+/// With command wrappers configured (`[wrappers.<name>]` in mise config;
+/// Omarchy 4.5 declares `claude`, `codex` and `grok` that way, to run them as
+/// the selected subscription account), mise creates and locks
+/// `<data dir>/command-wrappers/bin.lock` every time any shim or command
+/// wrapper runs, and writes nothing else there. [`mise_auto_map_dirs`] maps
+/// the data dir read-only, so that lock fails (`Read-only file system`, from
+/// mise's `lock_file.rs`) and every mise shim and wrapper exits 1: `ai-jail
+/// claude` never starts the agent, and `python3` or `node` from mise fails
+/// inside the sandbox.
+///
+/// A jail-owned empty file bound over the lock lets mise take it while the
+/// data dir stays read-only. The lock only serialises mise's own rewrites of
+/// the wrapper links, which the sandbox cannot make anyway, so a lock apart
+/// from the host's loses nothing. `None` unless the host's lock file exists
+/// (mise makes it on its first run with wrappers configured), since bwrap
+/// needs it as the mount point. `create` makes the jail-owned file (a launch,
+/// not a dry run).
+#[cfg(target_os = "linux")]
+pub(crate) fn mise_wrappers_lock(create: bool) -> Option<(PathBuf, PathBuf)> {
+    mise_wrappers_lock_from(
+        &mise_data_dir(
+            &home_dir(),
+            std::env::var_os("MISE_DATA_DIR").map(PathBuf::from),
+        ),
+        &toolchain_cache_root(),
+        create,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mise_wrappers_lock_from(
+    data_dir: &Path,
+    cache_root: &Path,
+    create: bool,
+) -> Option<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dest = data_dir.join("command-wrappers/bin.lock");
+    let is_file = dest
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file());
+    if !is_file {
+        return None;
+    }
+    let src = cache_root.join("mise/command-wrappers.lock");
+    if create {
+        std::fs::create_dir_all(src.parent()?).ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&src)
+            .ok()?;
+    }
+    Some((src, dest))
+}
+
+/// Whether `config`'s command, as exec will find it, is a mise command
+/// wrapper: a symlink in a `command-wrappers/bin` directory whose target is a
+/// file named `mise`. mise reads its `argv[0]` and runs the wrapper's
+/// configured command, so it needs mise's dirs in the sandbox.
+pub(crate) fn command_is_mise_wrapper(config: &Config) -> bool {
+    config
+        .command
+        .first()
+        .and_then(|cmd| find_executable(cmd, &child_path_env(config)))
+        .is_some_and(|path| is_mise_command_wrapper(&path))
+}
+
+fn is_mise_command_wrapper(path: &Path) -> bool {
+    let is_link = path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink());
+    let in_wrappers = path.parent().is_some_and(|dir| {
+        dir.file_name() == Some(OsStr::new("bin"))
+            && dir
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "command-wrappers")
+    });
+    is_link
+        && in_wrappers
+        && path.file_name() != Some(OsStr::new("mise"))
+        && path.canonicalize().is_ok_and(|target| {
+            target.is_file() && target.file_name() == Some(OsStr::new("mise"))
+        })
 }
 
 /// Encoded map specs for dev-toolchain cache persistence (issue: Part A).
@@ -1168,7 +1436,10 @@ pub(crate) fn unprivileged_netns_available() -> bool {
     use std::sync::OnceLock;
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        std::process::Command::new("bwrap")
+        let Ok(bwrap) = bwrap::bwrap_binary_path() else {
+            return false;
+        };
+        std::process::Command::new(bwrap)
             .args([
                 "--ro-bind",
                 "/",
@@ -1349,7 +1620,7 @@ fn mise_wrapper_command(
     // running it anyway makes mise resolve every declared tool over the
     // network, costing a multi-second timeout each before the agent starts,
     // then failing on shims that cannot resolve (issue #113).
-    let script = concat!(
+    let activation = concat!(
         "MISE=\"$1\"; shift; ",
         "if [ -x \"$MISE\" ] && { ",
         "[ -d \"${MISE_DATA_DIR:-$HOME/.local/share/mise}\" ] || ",
@@ -1357,11 +1628,16 @@ fn mise_wrapper_command(
         "\"$MISE\" trust -q && eval \"$(\"$MISE\" activate bash)\" && ",
         "eval \"$(\"$MISE\" env)\"; ",
         "fi; ",
-        "exec \"$@\"",
+    );
+    // Non-interactive Bash discards an inherited PS1. Restore our marker
+    // after activation so managed launchers can still recognize the jail.
+    let script = format!(
+        "{activation}export PS1={}; exec \"$@\"",
+        quote_shell_arg(JAIL_PS1)
     );
     let mut args = vec![
         if login_shell { "-lc" } else { "-c" }.into(),
-        script.into(),
+        script,
         "ai-jail-mise".into(),
         mise_path.display().to_string(),
         user_cmd.program,
@@ -1389,7 +1665,7 @@ fn browser_profile_launch_command(
         "firefox" | "librewolf" => {
             let profile_dir = match profile {
                 crate::config::BrowserProfile::Hard => {
-                    format!("/tmp/ai-jail-browser-{browser}")
+                    hard_browser_state_dir(browser).display().to_string()
                 }
                 crate::config::BrowserProfile::Soft => {
                     browser_state_dir(config)
@@ -1411,7 +1687,10 @@ fn browser_profile_launch_command(
         _ => {
             let data_dir = match profile {
                 crate::config::BrowserProfile::Hard => {
-                    format!("/tmp/ai-jail-browser-{browser}/data")
+                    hard_browser_state_dir(browser)
+                        .join("data")
+                        .display()
+                        .to_string()
                 }
                 crate::config::BrowserProfile::Soft => {
                     browser_state_dir(config)
@@ -1427,7 +1706,10 @@ fn browser_profile_launch_command(
             };
             let cache_dir = match profile {
                 crate::config::BrowserProfile::Hard => {
-                    format!("/tmp/ai-jail-browser-{browser}/cache")
+                    hard_browser_state_dir(browser)
+                        .join("cache")
+                        .display()
+                        .to_string()
                 }
                 crate::config::BrowserProfile::Soft => {
                     browser_state_dir(config)
@@ -1566,6 +1848,12 @@ pub fn platform_notes(config: &Config) {
     for warning in devin_xdg_warnings(config) {
         output::warn(&warning);
     }
+    #[cfg(target_os = "linux")]
+    if config.allow_loopback_connect == Some(true) {
+        output::info(
+            "--allow-loopback-connect has no effect on Linux; use --forward-port PORT for a host service.",
+        );
+    }
     #[cfg(target_os = "macos")]
     {
         seatbelt::platform_notes(config);
@@ -1612,13 +1900,13 @@ fn prepare_seatbelt_maps(
                 encoded.display()
             ));
         }
-        if !path_exists(&spec.source) {
-            output::warn(&format!(
-                "Path {} not found, skipping.",
-                spec.source.display()
-            ));
-            continue;
-        }
+        // Unlike bubblewrap's bind mounts, a Seatbelt `(literal ...)` /
+        // `(subpath ...)` rule does not require the path to exist when the
+        // profile is compiled. Emit the rule even for a source that is
+        // absent at launch (issue #208): tools that create, lock and unlink
+        // a fixed-path file on every run were otherwise unmappable, since
+        // the file is gone again after the first run and a literal map was
+        // skipped on the next launch.
         prepared.push(spec.encode());
     }
     Ok(prepared)
@@ -1630,6 +1918,15 @@ fn prepare_seatbelt_config(config: &Config) -> Result<Config, String> {
     prepared.rw_maps = prepare_seatbelt_maps(&config.rw_maps, "read-write")?;
     prepared.ro_maps = prepare_seatbelt_maps(&config.ro_maps, "read-only")?;
     Ok(prepared)
+}
+
+/// Host-side Unix sockets of the port bridges (Linux), by port: one per
+/// `--forward-port` and one per `--publish-port`. Empty elsewhere.
+#[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct BridgeSockets {
+    pub forward: Vec<(u16, PathBuf)>,
+    pub publish: Vec<(u16, PathBuf)>,
 }
 
 /// Build the sandbox command.
@@ -1650,7 +1947,7 @@ pub fn build(
     verbose: bool,
     sandbox_tty: Option<&Path>,
     proxy: Option<&crate::proxy::Proxy>,
-    forward_sockets: &[(u16, PathBuf)],
+    bridge_sockets: &BridgeSockets,
 ) -> Result<Command, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1661,12 +1958,12 @@ pub fn build(
             project_dir,
             verbose,
             proxy.and_then(|p| p.unix_path()),
-            forward_sockets,
+            bridge_sockets,
         )
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (guard, forward_sockets);
+        let _ = (guard, bridge_sockets);
         let prepared = prepare_seatbelt_config(config)?;
         seatbelt::build(
             &prepared,
@@ -1684,7 +1981,7 @@ pub fn dry_run(
     project_dir: &Path,
     verbose: bool,
     proxy: Option<&crate::proxy::Proxy>,
-    forward_sockets: &[(u16, PathBuf)],
+    bridge_sockets: &BridgeSockets,
 ) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1694,19 +1991,19 @@ pub fn dry_run(
             project_dir,
             verbose,
             proxy.and_then(|p| p.unix_path()),
-            forward_sockets,
+            bridge_sockets,
         )
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (guard, forward_sockets);
+        let _ = (guard, bridge_sockets);
         let prepared = prepare_seatbelt_config(config)?;
-        Ok(seatbelt::dry_run(
+        seatbelt::dry_run(
             &prepared,
             project_dir,
             verbose,
             proxy.map(|p| p.port()),
-        ))
+        )
     }
 }
 
@@ -2105,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn seatbelt_config_skips_invalid_and_missing_same_path_maps() {
+    fn seatbelt_config_skips_invalid_but_keeps_missing_same_path_maps() {
         let config = Config {
             ro_maps: vec![
                 PathBuf::from("/"),
@@ -2117,7 +2414,31 @@ mod tests {
 
         let prepared = prepare_seatbelt_config(&config).unwrap();
 
-        assert!(prepared.ro_maps.is_empty());
+        // The two malformed entries are dropped, but the well-formed path
+        // that is simply not present at launch is kept so a Seatbelt rule
+        // is still emitted for it (issue #208).
+        assert_eq!(
+            prepared.ro_maps,
+            vec![PathBuf::from("/definitely/missing/ai-jail-map")]
+        );
+    }
+
+    #[test]
+    fn regression_208_seatbelt_keeps_map_whose_target_is_missing() {
+        // A fixed-path lock file a tool creates and unlinks on every run is
+        // absent when the jail starts. The map must still produce a rule
+        // rather than being skipped as it was before #208.
+        let missing =
+            temp_test_dir("seatbelt-208-missing").join(".example-lock");
+        assert!(!path_exists(&missing));
+        let config = Config {
+            rw_maps: vec![missing.clone()],
+            ..Config::default()
+        };
+
+        let prepared = prepare_seatbelt_config(&config).unwrap();
+
+        assert_eq!(prepared.rw_maps, vec![missing]);
     }
 
     #[test]
@@ -2558,14 +2879,16 @@ mod tests {
         assert!(cmd.args.contains(&"--no-first-run".into()));
         assert!(cmd.args.contains(&"--disable-sync".into()));
         assert!(cmd.args.contains(&"--password-store=basic".into()));
-        assert!(
-            cmd.args.iter().any(|arg| arg
-                == "--user-data-dir=/tmp/ai-jail-browser-chromium/data")
-        );
-        assert!(
-            cmd.args.iter().any(|arg| arg
-                == "--disk-cache-dir=/tmp/ai-jail-browser-chromium/cache")
-        );
+        let state = hard_browser_state_dir("chromium");
+        assert!(cmd.args.iter().any(|arg| {
+            arg == &format!("--user-data-dir={}", state.join("data").display())
+        }));
+        assert!(cmd.args.iter().any(|arg| {
+            arg == &format!(
+                "--disk-cache-dir={}",
+                state.join("cache").display()
+            )
+        }));
     }
 
     #[test]
@@ -2619,7 +2942,9 @@ mod tests {
         assert_eq!(cmd.program, "firefox");
         assert!(cmd.args.contains(&"--no-remote".into()));
         assert!(cmd.args.contains(&"--profile".into()));
-        assert!(cmd.args.contains(&"/tmp/ai-jail-browser-firefox".into()));
+        assert!(cmd.args.contains(
+            &hard_browser_state_dir("firefox").display().to_string()
+        ));
     }
 
     #[test]
@@ -2632,6 +2957,64 @@ mod tests {
         let cmd = build_launch_command(&cfg);
         assert_eq!(cmd.program, "echo");
         assert_eq!(cmd.args, vec!["$(id)", ";rm"]);
+    }
+
+    #[test]
+    fn mise_wrapper_preserves_jail_marker_for_managed_launchers() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        // Non-interactive Bash unsets an inherited PS1. Exercise the real
+        // wrapper shell, including missing and failing mise activation.
+        let resolve = |name: &str| {
+            std::env::split_paths(
+                &std::env::var_os("PATH").expect("test PATH must be set"),
+            )
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("test command {name:?} not found"))
+        };
+        let bash = resolve("bash");
+        let printenv = resolve("printenv");
+        let mise_paths = [
+            resolve("true"),
+            resolve("false"),
+            PathBuf::from("/missing/mise"),
+        ];
+        for mise in &mise_paths {
+            for login in [false, true] {
+                let mut wrapped = mise_wrapper_command(
+                    mise,
+                    LaunchCommand {
+                        program: printenv.display().to_string(),
+                        args: vec!["PS1".into()],
+                    },
+                    login,
+                );
+                // The production command intentionally relies on the jail's
+                // PATH. The test uses the already-resolved host Bash so a
+                // concurrent environment fixture cannot make it flaky.
+                wrapped.program = bash.display().to_string();
+                let output = std::process::Command::new(&wrapped.program)
+                    .args(["--noprofile", "--norc"])
+                    .args(&wrapped.args)
+                    .env("PS1", JAIL_PS1)
+                    .env("MISE_DATA_DIR", std::env::temp_dir())
+                    .output()
+                    .expect("run the mise wrapper through Bash");
+                assert!(
+                    output.status.success(),
+                    "marker missing with mise={}, login={login}",
+                    mise.display()
+                );
+                assert_eq!(
+                    String::from_utf8(output.stdout)
+                        .unwrap()
+                        .trim_end_matches('\n'),
+                    JAIL_PS1,
+                    "mise={}, login={login}",
+                    mise.display()
+                );
+            }
+        }
     }
 
     #[test]
@@ -2707,7 +3090,7 @@ mod tests {
             !script.contains("&& exec \"$@\""),
             "activation must not gate the user command: {script}"
         );
-        assert!(script.contains("fi; exec \"$@\""));
+        assert!(script.contains("fi; export PS1="));
         // Activation only when mise has something to activate against.
         assert!(script.contains("MISE_DATA_DIR"));
         assert!(script.contains("MISE_CONFIG_DIR"));
@@ -2962,6 +3345,35 @@ mod tests {
     }
 
     #[test]
+    fn worktree_metadata_nested_in_project_is_rejected() {
+        // A project can satisfy the structural `<common>/worktrees/<name>`
+        // check with directories it owns. That circular proof must never turn
+        // a project ancestor into a host-side worktree metadata mount.
+        let root = temp_test_dir("nested-worktree-metadata");
+        let common = root.join("project");
+        let project = common.join("worktrees/checkout");
+        let git_dir = common.join("worktrees/admin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            project.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            git_dir.join("gitdir"),
+            format!("{}\n", project.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+
+        let err = validate_linked_git_worktree(&project).unwrap_err();
+        assert!(err.contains("overlaps project"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn discover_git_worktree_paths_respects_disabled_config() {
         let fixture = linked_worktree_fixture("worktree");
         let config = Config {
@@ -3023,6 +3435,22 @@ mod tests {
         std::os::unix::fs::symlink(&target, home.join(".local/bin/agent"))
             .unwrap();
         home
+    }
+
+    #[test]
+    fn command_discovery_keeps_the_lockdown_path() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = command_home_fixture("lockdown-path");
+        let bin = home.join(".local/bin");
+        let _path = EnvVarGuard::set("PATH", &bin);
+        let config = Config {
+            command: vec!["agent".into()],
+            env_pass: vec![format!("PATH={}", bin.display())],
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        assert!(command_paths_under(&config, &home).is_empty());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
@@ -3161,7 +3589,7 @@ mod tests {
     }
 
     #[test]
-    fn command_paths_under_ignores_missing_and_relative_commands() {
+    fn command_paths_under_ignores_missing_commands() {
         let home = command_home_fixture("miss");
         let path_env = home.join(".local/bin").display().to_string();
 
@@ -3170,8 +3598,7 @@ mod tests {
             command_paths_under_impl("no-such-agent", &home, &path_env)
                 .is_empty()
         );
-        // Relative-with-slash resolves against the project cwd, which
-        // is always mounted.
+        // An absent relative-with-slash command does not search PATH.
         assert!(
             command_paths_under_impl("./agent", &home, &path_env).is_empty()
         );
@@ -3180,7 +3607,7 @@ mod tests {
 
     fn docker_socket_fixture(tag: &str) -> PathBuf {
         let root = std::env::temp_dir()
-            .join(format!("ai-jail-docker-host-{tag}-{}", std::process::id()));
+            .join(format!("ajd-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -3220,7 +3647,20 @@ mod tests {
         // Whatever is left is one of the well-known paths, or nothing
         // — this runs on hosts with and without a Docker socket.
         if let Some(p) = resolved {
-            let well_known = [PathBuf::from("/var/run/docker.sock")];
+            let uid = unsafe { nix::libc::geteuid() };
+            let mut well_known = vec![
+                home_dir().join(".docker/run/docker.sock"),
+                home_dir().join(".colima/default/docker.sock"),
+                PathBuf::from(format!("/run/user/{uid}/docker.sock")),
+                PathBuf::from(format!("/run/user/{uid}/podman/podman.sock")),
+                PathBuf::from("/run/podman/podman.sock"),
+                PathBuf::from("/var/run/docker.sock"),
+            ];
+            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+                well_known.push(PathBuf::from(&runtime).join("docker.sock"));
+                well_known
+                    .push(PathBuf::from(runtime).join("podman/podman.sock"));
+            }
             assert!(
                 well_known.iter().any(|candidate| candidate == &p),
                 "unexpected fallback: {}",
@@ -3228,6 +3668,36 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn docker_socket_supports_container_host_and_rootless_runtime_discovery() {
+        let _lock = crate::test_utils::ENV_LOCK.lock().unwrap();
+        let root = docker_socket_fixture("podman-native");
+        let runtime = root.join("runtime");
+        std::fs::create_dir_all(runtime.join("podman")).unwrap();
+        let container_sock = root.join("container.sock");
+        let runtime_sock = runtime.join("podman/podman.sock");
+        let _container_listener =
+            std::os::unix::net::UnixListener::bind(&container_sock).unwrap();
+        let _runtime_listener =
+            std::os::unix::net::UnixListener::bind(&runtime_sock).unwrap();
+        let _docker = crate::test_utils::EnvVarGuard::remove("DOCKER_HOST");
+        let _container_clear =
+            crate::test_utils::EnvVarGuard::remove("CONTAINER_HOST");
+        let _container = crate::test_utils::EnvVarGuard::set(
+            "CONTAINER_HOST",
+            format!("unix://{}", container_sock.display()),
+        );
+        let _runtime = crate::test_utils::EnvVarGuard::set(
+            "XDG_RUNTIME_DIR",
+            runtime.display().to_string(),
+        );
+
+        assert_eq!(docker_socket(), Some(container_sock.clone()));
+        drop(_container);
+        assert_eq!(docker_socket(), Some(runtime_sock));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3345,5 +3815,166 @@ mod tests {
         // Only the symlink hops are collected; no final dir exists.
         assert!(paths.iter().all(|p| p.starts_with(&home)));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn bare_common_fixture(prefix: &str) -> PathBuf {
+        let root = temp_test_dir(prefix);
+        let project = root.join("project");
+        let git_dir = root.join("common/repo.git/worktrees/wt1");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            project.join(".git"),
+            "gitdir: ../common/repo.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("gitdir"), "../../../../project/.git\n")
+            .unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn main_repo_root_resolves_linked_worktree_to_common_dir_parent() {
+        let fixture = linked_worktree_fixture("mrr-ok");
+        let expected =
+            std::fs::canonicalize(fixture.root.join("common")).unwrap();
+        assert_eq!(main_repo_root(&fixture.project_dir), Ok(Some(expected)));
+    }
+
+    #[test]
+    fn main_repo_root_is_none_for_main_checkout() {
+        let dir = temp_test_dir("mrr-main");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(main_repo_root(&dir), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn main_repo_root_is_none_for_plain_directory() {
+        let dir = temp_test_dir("mrr-plain");
+        assert_eq!(main_repo_root(&dir), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn main_repo_root_is_none_for_bare_common_dir() {
+        let root = bare_common_fixture("mrr-bare");
+        assert_eq!(main_repo_root(&root.join("project")), Ok(None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn main_repo_root_reports_missing_main_checkout() {
+        let fixture = linked_worktree_fixture("mrr-gone");
+        std::fs::remove_dir_all(&fixture.common_dir).unwrap();
+        assert!(main_repo_root(&fixture.project_dir).is_err());
+    }
+
+    #[test]
+    fn main_repo_root_reports_refused_metadata() {
+        let fixture = linked_worktree_fixture("mrr-forged");
+        let elsewhere = fixture.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            fixture.git_dir.join("commondir"),
+            format!("{}\n", elsewhere.display()),
+        )
+        .unwrap();
+        assert!(main_repo_root(&fixture.project_dir).is_err());
+    }
+
+    /// A mise data dir with a command wrapper `claude` linked to a `mise`
+    /// file, and that wrapper dir's `bin.lock`, as mise leaves them once
+    /// wrappers are configured. Returns the fixture root (data dir under
+    /// `data/`, `mise` under `bin/`).
+    fn mise_wrappers_fixture(tag: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-mise-wrappers-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let wrappers = root.join("data/command-wrappers/bin");
+        std::fs::create_dir_all(&wrappers).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let mise = root.join("bin/mise");
+        std::fs::write(&mise, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink(&mise, wrappers.join("claude")).unwrap();
+        std::fs::write(root.join("data/command-wrappers/bin.lock"), "")
+            .unwrap();
+        root
+    }
+
+    #[test]
+    fn mise_wrappers_lock_binds_a_jail_owned_file_over_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = mise_wrappers_fixture("lock");
+        let (data, cache) = (root.join("data"), root.join("cache"));
+        let lock = data.join("command-wrappers/bin.lock");
+        let own = cache.join("mise/command-wrappers.lock");
+
+        // A dry run names the bind and creates nothing.
+        assert_eq!(
+            mise_wrappers_lock_from(&data, &cache, false),
+            Some((own.clone(), lock.clone()))
+        );
+        assert!(!own.exists());
+        // A launch creates the jail-owned file, private to the user.
+        assert_eq!(
+            mise_wrappers_lock_from(&data, &cache, true),
+            Some((own.clone(), lock.clone()))
+        );
+        let mode = own.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // No lock file (no wrappers configured): nothing to bind.
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(mise_wrappers_lock_from(&data, &cache, true), None);
+        // A lock that is a symlink is not mise's file: left alone.
+        std::os::unix::fs::symlink(&own, &lock).unwrap();
+        assert_eq!(mise_wrappers_lock_from(&data, &cache, true), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mise_command_wrapper_is_a_link_to_mise_in_command_wrappers() {
+        let root = mise_wrappers_fixture("wrapper");
+        let wrappers = root.join("data/command-wrappers/bin");
+        assert!(is_mise_command_wrapper(&wrappers.join("claude")));
+        // The same link elsewhere, a link there to another program, and a
+        // plain file there are not.
+        std::os::unix::fs::symlink(root.join("bin/mise"), root.join("claude"))
+            .unwrap();
+        assert!(!is_mise_command_wrapper(&root.join("claude")));
+        std::os::unix::fs::symlink("/bin/sh", wrappers.join("other")).unwrap();
+        assert!(!is_mise_command_wrapper(&wrappers.join("other")));
+        std::fs::write(wrappers.join("plain"), "").unwrap();
+        assert!(!is_mise_command_wrapper(&wrappers.join("plain")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn command_is_mise_wrapper_looks_the_command_up_on_the_child_path() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = mise_wrappers_fixture("path");
+        let wrappers = root.join("data/command-wrappers/bin");
+        let _path = EnvVarGuard::set(
+            "PATH",
+            format!("{}:/usr/bin:/bin", wrappers.display()),
+        );
+        let config = |cmd: &str| Config {
+            command: vec![cmd.into()],
+            ..Config::default()
+        };
+        assert!(command_is_mise_wrapper(&config("claude")));
+        assert!(command_is_mise_wrapper(&config(
+            &wrappers.join("claude").display().to_string()
+        )));
+        assert!(!command_is_mise_wrapper(&config("sh")));
+        assert!(!command_is_mise_wrapper(&Config::default()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

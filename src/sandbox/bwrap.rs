@@ -71,6 +71,23 @@ enum Mount {
 }
 
 impl Mount {
+    #[cfg(not(test))]
+    fn host_exposures(&self) -> Vec<(&Path, &Path)> {
+        match self {
+            Mount::RoBind { src, dest }
+            | Mount::FileRoBind { src, dest }
+            | Mount::Bind { src, dest }
+            | Mount::DevBind { src, dest } => vec![(src, dest)],
+            Mount::Overlay {
+                lower,
+                upper,
+                work,
+                dest,
+            } => vec![(lower, dest), (upper, dest), (work, dest)],
+            _ => Vec::new(),
+        }
+    }
+
     fn dest(&self) -> &Path {
         match self {
             Mount::RoBind { dest, .. }
@@ -186,6 +203,7 @@ struct MountSet {
     gpu: Vec<Mount>,
     kvm: Vec<Mount>,
     docker: Vec<Mount>,
+    docker_env: Vec<(String, String)>,
     tailscale: Vec<Mount>,
     shm: Vec<Mount>,
     display: Vec<Mount>,
@@ -198,8 +216,8 @@ struct MountSet {
     ssh_env: Vec<(String, String)>,
     claude_env: Vec<(String, String)>,
     /// Forced proxy environment in filtered-egress mode
-    /// (http_proxy/https_proxy/all_proxy + an emptied no_proxy), empty
-    /// otherwise.
+    /// (http_proxy/https_proxy/all_proxy + a no_proxy that names only
+    /// loopback, and only when a port is forwarded), empty otherwise.
     proxy_env: Vec<(String, String)>,
     pictures: Vec<Mount>,
     browser_state: Vec<Mount>,
@@ -225,6 +243,17 @@ struct MountSet {
 }
 
 impl MountSet {
+    #[cfg(not(test))]
+    fn validate_trusted_store_exclusion(&self) -> Result<(), String> {
+        crate::config_store::validate_resolved_exposures(
+            self.ordered_mounts()
+                .into_iter()
+                .flatten()
+                .flat_map(Mount::host_exposures),
+            self.mask.iter().chain(self.deny.iter()).map(Mount::dest),
+        )
+    }
+
     fn landlock_map_mounts(&self) -> impl Iterator<Item = &Mount> {
         self.devin_state
             .iter()
@@ -367,6 +396,11 @@ impl MountSet {
                 args.push(key.clone());
                 args.push(val.clone());
             }
+            for (key, val) in &self.docker_env {
+                args.push("--setenv".into());
+                args.push(key.clone());
+                args.push(val.clone());
+            }
             for (key, val) in &self.systemd_env {
                 args.push("--setenv".into());
                 args.push(key.clone());
@@ -400,7 +434,7 @@ impl MountSet {
         // applies --setenv in order, so these forced values also win
         // over a user-supplied `--env http_proxy=...` -- in filtered
         // mode the child must not be told to use a different proxy,
-        // and the emptied no_proxy must not exempt anything.
+        // and no_proxy must not exempt anything beyond loopback.
         for (key, val) in &self.proxy_env {
             args.push("--setenv".into());
             args.push(key.clone());
@@ -422,9 +456,11 @@ impl MountSet {
 
 /// bwrap environment arguments for normal (non-lockdown) mode.
 ///
-/// Full inheritance (`--inherit-env`) keeps the host environment as
-/// bwrap would by default, with env_pass entries forced verbatim via
-/// `--setenv` (winning over the `--unsetenv` hardening above). The
+/// Full inheritance (`--inherit-env`) recreates the host environment through
+/// explicit `--setenv` arguments, with env_pass entries forced verbatim
+/// (winning over the inherited values). The outer bwrap process itself is
+/// launched with an empty environment so host-only values are not readable
+/// through its `/proc/<pid>/environ`. The
 /// default filters to the safe allowlist: `--clearenv` followed by a
 /// `--setenv` per kept variable.
 ///
@@ -437,7 +473,7 @@ fn env_args(inherit_env: bool, env_pass: &[String]) -> Vec<String> {
     let host_env: Vec<(String, String)> = std::env::vars().collect();
     let mut args = Vec::new();
     if inherit_env {
-        let mut env = Vec::new();
+        let mut env = host_env.clone();
         crate::config::apply_env_pass(&mut env, env_pass, &host_env);
         for (name, value) in env {
             args.extend(["--setenv".into(), name, value]);
@@ -449,8 +485,34 @@ fn env_args(inherit_env: bool, env_pass: &[String]) -> Vec<String> {
         {
             args.extend(["--setenv".into(), name, value]);
         }
+        for (name, value) in login_name_env(env_pass) {
+            args.extend(["--setenv".into(), name.into(), value]);
+        }
     }
     args
+}
+
+/// `USER` and `LOGNAME` for the filtered environment, from the passwd
+/// entry of the invoking uid: the same name `whoami`, `id -un` and the
+/// shell prompt already read from the jail's `/etc/passwd`, so this
+/// exposes nothing new. Without them, everything that reads `$USER`
+/// (`/tmp/$USER` paths, the `psql` default role, shell prompts and
+/// titles) sees an empty name. A name chosen with `--env` wins.
+fn login_name_env(env_pass: &[String]) -> Vec<(&'static str, String)> {
+    let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::getuid())
+    else {
+        return Vec::new();
+    };
+    ["USER", "LOGNAME"]
+        .into_iter()
+        .filter(|var| {
+            !env_pass.iter().any(|entry| {
+                crate::config::parse_env_entry(entry)
+                    .is_ok_and(|(name, _)| name == *var)
+            })
+        })
+        .map(|var| (var, user.name.clone()))
+        .collect()
 }
 
 struct MountSources<'a> {
@@ -460,6 +522,10 @@ struct MountSources<'a> {
     empty_path: &'a Path,
     deny_file_path: &'a Path,
     deny_dir_path: &'a Path,
+    /// Whether discovery may create the host-side directories a mount
+    /// needs (the soft browser profile, overlay layer storage). `--dry-run`
+    /// turns it off: it prints the same mounts without creating them.
+    create_dirs: bool,
 }
 
 impl<'a> MountSources<'a> {
@@ -471,6 +537,7 @@ impl<'a> MountSources<'a> {
             empty_path: guard.empty_path(),
             deny_file_path: guard.deny_file_path(),
             deny_dir_path: guard.deny_dir_path(),
+            create_dirs: true,
         }
     }
 
@@ -487,6 +554,7 @@ impl<'a> MountSources<'a> {
             empty_path,
             deny_file_path: empty_path,
             deny_dir_path: empty_path,
+            create_dirs: true,
         }
     }
 }
@@ -633,10 +701,11 @@ fn self_binary_path() -> Option<PathBuf> {
 
 pub(crate) fn bwrap_binary_path() -> Result<PathBuf, String> {
     let mut override_error: Option<String> = None;
+    let mut rejected: Vec<(PathBuf, String)> = Vec::new();
 
     if let Some(raw) = std::env::var_os(BWRAP_ENV_VAR) {
         let p = PathBuf::from(raw);
-        if let Some(path) = trusted_bwrap_path(&p) {
+        if let Some(path) = trusted_bwrap_candidate(&p, &mut rejected) {
             return Ok(path);
         }
         output::security_warn(
@@ -650,7 +719,7 @@ pub(crate) fn bwrap_binary_path() -> Result<PathBuf, String> {
 
     for candidate in BWRAP_CANDIDATES {
         let p = PathBuf::from(candidate);
-        if let Some(path) = trusted_bwrap_path(&p) {
+        if let Some(path) = trusted_bwrap_candidate(&p, &mut rejected) {
             return Ok(path);
         }
     }
@@ -658,24 +727,47 @@ pub(crate) fn bwrap_binary_path() -> Result<PathBuf, String> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("bwrap");
-            if let Some(path) = trusted_bwrap_path(&candidate) {
+            if let Some(path) =
+                trusted_bwrap_candidate(&candidate, &mut rejected)
+            {
                 return Ok(path);
             }
         }
     }
 
-    let mut msg = String::from(
-        "bwrap (bubblewrap) not found in trusted locations. Install it:\n  \
-         Arch: pacman -S bubblewrap\n  \
-         Debian/Ubuntu: apt install bubblewrap\n  \
-         Fedora: dnf install bubblewrap\n\
-         Or set BWRAP_BIN=/absolute/path/to/bwrap",
-    );
+    Err(bwrap_lookup_error(&rejected, override_error))
+}
+
+fn bwrap_lookup_error(
+    rejected: &[(PathBuf, String)],
+    override_error: Option<String>,
+) -> String {
+    let mut msg = if rejected.is_empty() {
+        String::from(
+            "bwrap (bubblewrap) not found in trusted locations. Install it:\n  \
+             Arch: pacman -S bubblewrap\n  \
+             Debian/Ubuntu: apt install bubblewrap\n  \
+             Fedora: dnf install bubblewrap\n\
+             Or set BWRAP_BIN=/absolute/path/to/bwrap",
+        )
+    } else {
+        let mut msg = String::from(
+            "bwrap (bubblewrap) was found but failed trusted binary \
+             validation. ai-jail only runs a bwrap that is an executable \
+             file owned by root (or in a protected Nix store) and not \
+             writable by group or others:",
+        );
+        for (_, line) in rejected {
+            msg.push_str("\n  ");
+            msg.push_str(line);
+        }
+        msg
+    };
     if let Some(err) = override_error {
         msg.push('\n');
         msg.push_str(&err);
     }
-    Err(msg)
+    msg
 }
 
 /// Use --new-session only when stdin is NOT a terminal.
@@ -700,18 +792,101 @@ fn should_use_new_session() -> bool {
     !crate::statusbar::is_active() && !std::io::stdin().is_terminal()
 }
 
-fn trusted_bwrap_path(path: &Path) -> Option<PathBuf> {
+/// Trusted system copy of the helper `name`, under the same ownership rules
+/// as bwrap. Never a PATH lookup: the supervisor runs it outside the
+/// sandbox, so a copy planted in a writable PATH entry must not win.
+pub(crate) fn trusted_system_binary(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        return None;
+    }
+    let mut rejected = Vec::new();
+    [
+        "/usr/bin",
+        "/bin",
+        "/usr/local/bin",
+        "/run/current-system/sw/bin",
+    ]
+    .iter()
+    .find_map(|dir| {
+        trusted_bwrap_candidate(&Path::new(dir).join(name), &mut rejected)
+    })
+}
+
+/// Returns the canonical path when `path` is a trusted bwrap. A candidate
+/// that exists but is refused is recorded in `rejected` (once per canonical
+/// path) with the reason, so the final error can say it was found rather
+/// than "not found".
+fn trusted_bwrap_candidate(
+    path: &Path,
+    rejected: &mut Vec<(PathBuf, String)>,
+) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok()?;
     let metadata = canonical.metadata().ok()?;
     let in_nix_store = canonical.starts_with(NIX_STORE)
         && nix_store_is_protected(Path::new(NIX_STORE));
-    trusted_binary_metadata(
+    let (is_file, uid, mode) = (
         metadata.file_type().is_file(),
         metadata.uid(),
         metadata.mode(),
-        in_nix_store,
-    )
-    .then_some(canonical)
+    );
+    if trusted_binary_metadata(is_file, uid, mode, in_nix_store) {
+        return Some(canonical);
+    }
+    if rejected.iter().any(|(seen, _)| *seen == canonical) {
+        return None;
+    }
+
+    let shown = if canonical == path {
+        path.display().to_string()
+    } else {
+        format!("{} -> {}", path.display(), canonical.display())
+    };
+    let line = format!(
+        "{shown}: {}",
+        untrusted_binary_reason(
+            is_file,
+            uid,
+            mode,
+            in_nix_store,
+            overflow_uid()
+        )
+    );
+    rejected.push((canonical, line));
+    None
+}
+
+/// The kernel's overflow uid: what `stat` reports, inside a user
+/// namespace, for an owner that namespace does not map (usually 65534).
+fn overflow_uid() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// Why `trusted_binary_metadata` refused a binary, for the error message.
+fn untrusted_binary_reason(
+    is_file: bool,
+    uid: u32,
+    mode: u32,
+    in_nix_store: bool,
+    overflow_uid: Option<u32>,
+) -> String {
+    let perms = mode & 0o7777;
+    if !is_file {
+        "not a regular file".into()
+    } else if mode & 0o111 == 0 {
+        format!("not executable (mode {perms:04o})")
+    } else if uid == 0 || in_nix_store {
+        format!("writable by group or others (mode {perms:04o})")
+    } else if overflow_uid == Some(uid) {
+        format!(
+            "owned by uid {uid} (the overflow uid), not root. Inside a user \
+             namespace that does not map root, such as a rootless \
+             container, a root-owned file shows up as this uid"
+        )
+    } else {
+        format!("owned by uid {uid}, not root")
+    }
 }
 
 /// Whether the Nix store itself is beyond the reach of whoever runs
@@ -725,7 +900,8 @@ fn trusted_bwrap_path(path: &Path) -> Option<PathBuf> {
 /// safe — a member may create new store paths but cannot replace someone
 /// else's — so `nix_store_metadata_is_protected` explicitly requires it on
 /// group-writable stores. A store owned by a non-root user (e.g. a single-user
-/// install) must carry no write bits at all.
+/// install) is never protected: its owner can restore write permission even
+/// when the current mode has no write bits.
 fn nix_store_is_protected(store: &Path) -> bool {
     store.metadata().is_ok_and(|m| {
         m.is_dir() && nix_store_metadata_is_protected(m.uid(), m.mode())
@@ -739,11 +915,7 @@ fn nix_store_metadata_is_protected(uid: u32, mode: u32) -> bool {
         return false;
     }
 
-    if uid == 0 || uid == 65534 {
-        mode & 0o002 == 0
-    } else {
-        mode & 0o222 == 0
-    }
+    (uid == 0 || uid == 65534) && mode & 0o002 == 0
 }
 
 fn trusted_binary_metadata(
@@ -1148,8 +1320,10 @@ fn resolve_landlock_wrapper(
         // restriction control off: spawning the in-sandbox proxy bridge
         // before the agent execs.
         && config.network_mode() != crate::config::NetworkMode::Filtered
-        // Port forwards need it for the same reason: their bridges.
+        // Port forwards and publishes need it for the same reason: their
+        // bridges.
         && config.forward_ports().is_empty()
+        && config.publish_ports().is_empty()
     {
         return Ok(None);
     }
@@ -1273,6 +1447,10 @@ fn landlock_wrapper_args(
         args.push("--allow-host".into());
         args.push(host.clone());
     }
+    for host in config.allow_private_hosts() {
+        args.push("--allow-private-host".into());
+        args.push(host.clone());
+    }
     if config.network_mode() == crate::config::NetworkMode::Filtered {
         args.push("--proxy-bridge-port".into());
         args.push(crate::proxy::BRIDGE_PORT.to_string());
@@ -1282,6 +1460,12 @@ fn landlock_wrapper_args(
     // net ruleset adds each to its ConnectTcp allow set.
     for port in config.forward_ports() {
         args.push("--forward-port".into());
+        args.push(port.to_string());
+    }
+    // Published ports likewise: one reverse bridge per port, and lockdown's
+    // ruleset lets the jailed service bind each one.
+    for port in config.publish_ports() {
+        args.push("--publish-port".into());
         args.push(port.to_string());
     }
 
@@ -1315,7 +1499,7 @@ pub fn build(
     project_dir: &Path,
     verbose: bool,
     proxy_socket: Option<&Path>,
-    forward_sockets: &[(u16, PathBuf)],
+    bridge_sockets: &super::BridgeSockets,
 ) -> Result<Command, String> {
     let sources = MountSources::from_guard(guard);
     let mount_set =
@@ -1351,7 +1535,7 @@ pub fn build(
     }
 
     opt_args.extend(proxy_socket_mount_args(config, proxy_socket)?);
-    opt_args.extend(forward_socket_mount_args(config, forward_sockets)?);
+    opt_args.extend(bridge_socket_mount_args(config, bridge_sockets)?);
 
     opt_args.extend(mount_set.isolation_args(
         project_dir,
@@ -1370,6 +1554,9 @@ pub fn build(
     }
 
     let mut cmd = Command::new(bwrap);
+    // Environment filtering must cover the long-lived bwrap supervisor as
+    // well as its child. All intended child values are encoded in opt_args.
+    cmd.env_clear();
     let args_fd = write_bwrap_args_fd(&opt_args)?;
     cmd.arg("--args").arg(args_fd.to_string());
 
@@ -1486,29 +1673,44 @@ fn proxy_socket_mount_args(
     }
 }
 
-/// Port forwards: bind each host-side forward socket into the sandbox
-/// at its fixed per-port path. Same placement and reasoning as the proxy
-/// socket above. Fails closed when a configured port has no socket --
-/// the bridge would otherwise listen on a port that leads nowhere.
-fn forward_socket_mount_args(
+/// Port forwards and publishes: bind each host-side bridge socket into
+/// the sandbox at its fixed per-port path. Same placement and reasoning
+/// as the proxy socket above. Fails closed when a configured port has no
+/// socket -- its bridge would otherwise lead nowhere.
+fn bridge_socket_mount_args(
     config: &Config,
-    forward_sockets: &[(u16, PathBuf)],
+    sockets: &super::BridgeSockets,
 ) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
-    for &port in config.forward_ports() {
-        let Some((_, sock)) = forward_sockets.iter().find(|(p, _)| *p == port)
-        else {
-            return Err(format!(
-                "--forward-port {port} requires its host-side Unix socket"
-            ));
-        };
-        args.extend(
-            Mount::Bind {
-                src: sock.clone(),
-                dest: crate::proxy::forward_in_sandbox_path(port),
-            }
-            .to_args(),
-        );
+    for (ports, sockets, flag, in_sandbox_path) in [
+        (
+            config.forward_ports(),
+            &sockets.forward,
+            "--forward-port",
+            crate::proxy::forward_in_sandbox_path as fn(u16) -> PathBuf,
+        ),
+        (
+            config.publish_ports(),
+            &sockets.publish,
+            "--publish-port",
+            crate::proxy::publish_in_sandbox_path,
+        ),
+    ] {
+        for &port in ports {
+            let Some((_, sock)) = sockets.iter().find(|(p, _)| *p == port)
+            else {
+                return Err(format!(
+                    "{flag} {port} requires its host-side Unix socket"
+                ));
+            };
+            args.extend(
+                Mount::Bind {
+                    src: sock.clone(),
+                    dest: in_sandbox_path(port),
+                }
+                .to_args(),
+            );
+        }
     }
     Ok(args)
 }
@@ -1519,18 +1721,22 @@ pub fn dry_run(
     project_dir: &Path,
     verbose: bool,
     proxy_socket: Option<&Path>,
-    forward_sockets: &[(u16, PathBuf)],
+    bridge_sockets: &super::BridgeSockets,
 ) -> Result<String, String> {
-    let sources = MountSources::from_guard(guard);
+    let sources = MountSources {
+        create_dirs: false,
+        ..MountSources::from_guard(guard)
+    };
     let args = build_dry_run_args_forwarded(
         config,
         project_dir,
         &sources,
         verbose,
         proxy_socket,
-        forward_sockets,
+        bridge_sockets,
     )?;
-    Ok(format_dry_run_args(&args))
+    let secret_names = crate::config::env_pass_names(&config.env_pass);
+    Ok(format_dry_run_args_redacting(&args, &secret_names))
 }
 
 #[cfg(test)]
@@ -1560,7 +1766,7 @@ fn build_dry_run_args_full(
         sources,
         verbose,
         proxy_socket,
-        &[],
+        &super::BridgeSockets::default(),
     )
 }
 
@@ -1570,7 +1776,7 @@ fn build_dry_run_args_forwarded(
     sources: &MountSources<'_>,
     verbose: bool,
     proxy_socket: Option<&Path>,
-    forward_sockets: &[(u16, PathBuf)],
+    bridge_sockets: &super::BridgeSockets,
 ) -> Result<Vec<String>, String> {
     let mount_set =
         discover_mounts_full(config, project_dir, sources, verbose)?;
@@ -1593,7 +1799,7 @@ fn build_dry_run_args_forwarded(
     }
 
     args.extend(proxy_socket_mount_args(config, proxy_socket)?);
-    args.extend(forward_socket_mount_args(config, forward_sockets)?);
+    args.extend(bridge_socket_mount_args(config, bridge_sockets)?);
 
     args.extend(mount_set.isolation_args(
         project_dir,
@@ -1615,7 +1821,16 @@ fn build_dry_run_args_forwarded(
     Ok(args)
 }
 
-fn format_dry_run_args(args: &[String]) -> String {
+/// Render a launch command for `--dry-run`.
+///
+/// Values of variables the user supplied through `env_pass` (config,
+/// `--env`, `--env-from-file`) are masked: passing a secret into the
+/// sandbox must not print it into scrollback or CI logs. Names stay, and
+/// values the sandbox derives itself (allowlist, proxy, mise) are shown.
+fn format_dry_run_args_redacting(
+    args: &[String],
+    secret_names: &[String],
+) -> String {
     if args.is_empty() {
         return String::new();
     }
@@ -1638,6 +1853,26 @@ fn format_dry_run_args(args: &[String]) -> String {
             }
             out.push('\n');
             break;
+        }
+
+        // `--setenv NAME VALUE`: keep the name, mask a user-supplied value.
+        if arg == "--setenv" && i + 2 < args.len() {
+            out.push_str("  --setenv ");
+            out.push_str(&super::quote_shell_arg(&args[i + 1]));
+            out.push(' ');
+            // Phantom placeholders are not secrets and stay readable; they
+            // show that substitution is in effect.
+            let is_placeholder = args[i + 2].starts_with("AIJAIL-PHANTOM-");
+            if secret_names.iter().any(|name| name == &args[i + 1])
+                && !is_placeholder
+            {
+                out.push_str("<redacted>");
+            } else {
+                out.push_str(&super::quote_shell_arg(&args[i + 2]));
+            }
+            out.push_str(" \\\n");
+            i += 3;
+            continue;
         }
 
         if arg.starts_with("--") {
@@ -1718,7 +1953,11 @@ fn discover_mounts_full(
     let proxy_env = if config.network_mode()
         == crate::config::NetworkMode::Filtered
     {
-        let mut vars = crate::proxy::env_vars(crate::proxy::BRIDGE_PORT);
+        let mut vars = crate::proxy::env_vars(
+            crate::proxy::BRIDGE_PORT,
+            config.forward_ports(),
+            true,
+        );
         if lockdown {
             for key in config.secret_hosts.keys() {
                 if let Some(value) = config.env_pass.iter().find_map(|entry| {
@@ -1746,8 +1985,12 @@ fn discover_mounts_full(
     );
     let pictures_mount =
         discover_pictures_mount(config, lockdown, browser_mode);
-    let browser_state_mount =
-        discover_browser_state_mount(config, browser_profile, verbose);
+    let browser_state_mount = discover_browser_state_mount(
+        config,
+        browser_profile,
+        sources.create_dirs,
+        verbose,
+    );
     let home_dotfiles = discover_home_dotfiles_full(
         config,
         private_home,
@@ -1775,20 +2018,41 @@ fn discover_mounts_full(
         }
         (vec![], vec![])
     } else {
-        overlay_mounts(&config.overlay_maps, project_dir, verbose)?
+        overlay_mounts(
+            &config.overlay_maps,
+            project_dir,
+            sources.create_dirs,
+            verbose,
+        )?
+    };
+    // Lockdown clears the environment to paths already supplied by the
+    // sandbox, so it intentionally skips host command exemptions.
+    let command_binary = if !lockdown {
+        discover_command_binary(
+            config,
+            config.private_home_enabled(),
+            &[&home_dotfiles, &devin_state],
+            verbose,
+        )
+    } else {
+        vec![]
     };
     let (extra_outside, extra_inside) = if lockdown || browser_mode {
         (vec![], vec![])
     } else {
-        split_by_project(
-            extra_mounts(&config.rw_maps, &config.ro_maps),
-            project_dir,
-        )
+        let mut extra = extra_mounts(&config.rw_maps, &config.ro_maps);
+        extra.extend(mise_wrappers_lock_mount(&extra, sources.create_dirs));
+        split_by_project(extra, project_dir)
     };
     let (overlay_outside, overlay_inside) =
         split_by_project(overlay_mounts_v, project_dir);
 
-    Ok(MountSet {
+    let (docker_mounts, docker_env) = if enable_docker {
+        discover_docker()
+    } else {
+        (vec![], vec![])
+    };
+    let mounts = MountSet {
         base: discover_base(
             sources.hosts_mount,
             sources.resolv_mount,
@@ -1824,17 +2088,7 @@ fn discover_mounts_full(
         } else {
             discover_local_overrides()
         },
-        // Lockdown clears the environment to paths already supplied by the
-        // sandbox, so it intentionally skips host command exemptions.
-        command_binary: if !lockdown {
-            discover_command_binary(
-                config,
-                config.private_home_enabled(),
-                verbose,
-            )
-        } else {
-            vec![]
-        },
+        command_binary,
         git_worktree: git_worktree_mounts(config, project_dir, verbose),
         gpu: if enable_gpu {
             discover_gpu(verbose)
@@ -1846,11 +2100,8 @@ fn discover_mounts_full(
         } else {
             vec![]
         },
-        docker: if enable_docker {
-            discover_docker()
-        } else {
-            vec![]
-        },
+        docker: docker_mounts,
+        docker_env,
         tailscale: if enable_tailscale {
             discover_tailscale()
         } else {
@@ -1882,7 +2133,10 @@ fn discover_mounts_full(
         mask: mask_mounts,
         deny: deny_mounts,
         overlay_hide: overlay_hide_v,
-    })
+    };
+    #[cfg(not(test))]
+    mounts.validate_trusted_store_exclusion()?;
+    Ok(mounts)
 }
 
 /// Split mounts into (outside, inside) the project directory. A mount
@@ -2036,11 +2290,14 @@ fn discover_home_dotfiles_full(
     if private_home {
         let home = super::home_dir();
         if agent_state {
-            for relative in command_state_paths(config) {
-                if state_path_hidden(relative, &config.hide_dotdirs) {
+            for state in command_state_paths(config) {
+                if state_path_hidden(
+                    state.authority.relative,
+                    &config.hide_dotdirs,
+                ) {
                     continue;
                 }
-                let path = home.join(relative);
+                let path = state.path;
                 if safe_state_dir(&path) {
                     mounts.push(Mount::Bind {
                         src: path.clone(),
@@ -2058,29 +2315,55 @@ fn discover_home_dotfiles_full(
                 });
             }
         }
-        let claude_json = home.join(".claude.json");
-        if agent_state
-            && !state_path_hidden(".claude", &config.hide_dotdirs)
-            && crate::command::effective_name(&config.command) == Some("claude")
-            && safe_state_file(&claude_json)
-        {
-            mounts.push(Mount::Bind {
-                src: claude_json.clone(),
-                dest: claude_json,
-            });
+        if agent_state {
+            for state in command_state_files(config) {
+                if state_path_hidden(
+                    crate::authority_inventory::state_hide_scope(
+                        state.authority,
+                    ),
+                    &config.hide_dotdirs,
+                ) {
+                    continue;
+                }
+                let path = state.path;
+                if safe_state_file(&path) {
+                    mounts.push(Mount::Bind {
+                        src: path.clone(),
+                        dest: path,
+                    });
+                }
+            }
         }
     } else if agent_state {
         // Non-private-home passthrough still gates the command-state
         // extras that the generic dotdir enumeration never mounts
         // (kimi's state dirs are in DOTDIR_DENY; .claude.json is a file).
-        if crate::command::effective_name(&config.command)
-            .is_some_and(|name| name.starts_with("kimi"))
-        {
-            for relative in [".kimi", ".kimi-code"] {
-                if state_path_hidden(relative, &config.hide_dotdirs) {
+        for name in config.effective_harnesses() {
+            for state in crate::authority_inventory::resolve_harness_state(
+                name,
+                crate::authority_inventory::LocationBasis::Home,
+                crate::authority_inventory::Platform::Linux,
+                &super::home_dir(),
+            )
+            .into_iter()
+            .filter(|entry| {
+                entry.authority.provider == "kimi"
+                    && matches!(
+                        entry.authority.exposure,
+                        crate::authority_inventory::ExposureMode::HarnessState {
+                            kind: crate::authority_inventory::StateKind::Directory,
+                            ..
+                        }
+                    )
+            })
+            {
+                if state_path_hidden(
+                    state.authority.relative,
+                    &config.hide_dotdirs,
+                ) {
                     continue;
                 }
-                let path = super::home_dir().join(relative);
+                let path = state.path;
                 if safe_state_dir(&path) {
                     mounts.push(Mount::Bind {
                         src: path.clone(),
@@ -2089,14 +2372,20 @@ fn discover_home_dotfiles_full(
                 }
             }
         }
-        let claude_json = super::home_dir().join(".claude.json");
-        if !state_path_hidden(".claude", &config.hide_dotdirs)
-            && safe_state_file(&claude_json)
-        {
-            mounts.push(Mount::Bind {
-                src: claude_json.clone(),
-                dest: claude_json,
-            });
+        for state in command_state_files(config) {
+            if state_path_hidden(
+                crate::authority_inventory::state_hide_scope(state.authority),
+                &config.hide_dotdirs,
+            ) {
+                continue;
+            }
+            let path = state.path;
+            if safe_state_file(&path) {
+                mounts.push(Mount::Bind {
+                    src: path.clone(),
+                    dest: path,
+                });
+            }
         }
     }
     if !private_home && config.docker_enabled() {
@@ -2131,7 +2420,7 @@ fn discover_devin_state_mounts(
     project_dir: &Path,
     verbose: bool,
 ) -> Vec<Mount> {
-    if crate::command::effective_name(&config.command) != Some("devin")
+    if !config.has_harness("devin")
         || config.lockdown_enabled()
         || config.browser_profile().is_some()
     {
@@ -2231,42 +2520,44 @@ fn discover_devin_state_mounts(
     mounts
 }
 
-fn command_state_paths(config: &Config) -> &'static [&'static str] {
-    match crate::command::effective_name(&config.command) {
-        Some("claude") => &[".claude"],
-        Some("codex") => &[".codex"],
-        Some("opencode") => &[".config/opencode", ".local/share/opencode"],
-        Some("crush") => &[".crush", ".config/crush", ".local/share/crush"],
-        // kimi-cli stores its OAuth credentials and config in ~/.kimi
-        // (~/.kimi/credentials, ~/.kimi/config.toml). ~/.kimi-code is kept
-        // as a legacy alias for any older install that used it (#150).
-        Some(name) if name.starts_with("kimi") => &[".kimi", ".kimi-code"],
-        Some("gemini") => &[".gemini"],
-        // Antigravity stores its OAuth under ~/.gemini/antigravity-cli and
-        // shares ~/.gemini's Google OAuth, so its credential home is ~/.gemini.
-        Some("antigravity") => &[".gemini"],
-        Some("grok") => &[".grok"],
-        Some("jcode") => &[".jcode", ".config/jcode"],
-        Some("pi") => &[".pi", ".pi-lens"],
-        Some("aider") => &[".aider"],
-        Some("soulforge") => &[".soulforge"],
-        Some("omp") => &[".omp"],
-        // kiro-cli keeps agents, settings and sessions in ~/.kiro and its
-        // login (data.sqlite3) in the XDG data dir. The DOTDIR_RW and
-        // LOCAL_SHARE_RW entries from #73 only apply without private home,
-        // so under the default private home it started logged out.
-        Some("kiro-cli") => &[".kiro", ".local/share/kiro-cli"],
-        // prime-agent keeps auth, sessions, and the Continual
-        // Harness state under ~/.prime/agent (CONFIG_DIR_NAME in
-        // packages/coding-agent/src/config.ts). Deliberately not the
-        // whole ~/.prime: sibling config.json holds the prime CLI's
-        // compute/sandbox API key.
-        Some("prime-agent") => &[".prime/agent"],
-        // Mistral Vibe keeps config, skills, MCP server definitions,
-        // session history, and login/session state under ~/.vibe.
-        Some("vibe") => &[".vibe"],
-        _ => &[],
-    }
+fn command_state_paths(
+    config: &Config,
+) -> Vec<crate::authority_inventory::ResolvedStatePath> {
+    command_state_entries(
+        config,
+        crate::authority_inventory::StateKind::Directory,
+    )
+}
+
+fn command_state_files(
+    config: &Config,
+) -> Vec<crate::authority_inventory::ResolvedStatePath> {
+    command_state_entries(config, crate::authority_inventory::StateKind::File)
+}
+
+fn command_state_entries(
+    config: &Config,
+    wanted: crate::authority_inventory::StateKind,
+) -> Vec<crate::authority_inventory::ResolvedStatePath> {
+    config
+        .effective_harnesses()
+        .into_iter()
+        .flat_map(|harness| {
+            crate::authority_inventory::resolve_harness_state(
+                harness,
+                crate::authority_inventory::LocationBasis::Home,
+                crate::authority_inventory::Platform::Linux,
+                &super::home_dir(),
+            )
+        })
+        .filter_map(|entry| match entry.authority.exposure {
+            crate::authority_inventory::ExposureMode::HarnessState {
+                kind,
+                ..
+            } if kind == wanted => Some(entry),
+            _ => None,
+        })
+        .collect()
 }
 
 /// User hide_dotdirs override for command agent-state mounts: hiding
@@ -2301,6 +2592,7 @@ fn safe_state_file(path: &Path) -> bool {
 fn discover_browser_state_mount(
     config: &Config,
     profile: Option<crate::config::BrowserProfile>,
+    create_dir: bool,
     verbose: bool,
 ) -> Vec<Mount> {
     if profile != Some(crate::config::BrowserProfile::Soft) {
@@ -2309,7 +2601,9 @@ fn discover_browser_state_mount(
     let Some(path) = super::browser_state_dir(config) else {
         return vec![];
     };
-    if let Err(e) = std::fs::create_dir_all(&path) {
+    // --dry-run shows the bind a launch would make without creating the
+    // profile directory on the host.
+    if create_dir && let Err(e) = std::fs::create_dir_all(&path) {
         output::warn(&format!(
             "Browser profile: cannot create {}: {e}",
             path.display()
@@ -2342,7 +2636,9 @@ fn build_mask_mounts(
         } else {
             project_dir.join(p)
         };
-        if !super::path_exists(&target) {
+        let migrated_legacy_name = target == project_dir.join(".ai-jail")
+            && crate::config_store::project_has_external_policy(project_dir);
+        if !super::path_exists(&target) && !migrated_legacy_name {
             // A skipped mask is a dropped confidentiality control, so it
             // must stay visible even under --exec quiet.
             output::security_warn(&format!(
@@ -2676,6 +2972,7 @@ fn discover_subdir_hide(parent: &str, deny_list: &[&str]) -> Vec<Mount> {
 fn discover_command_binary(
     config: &Config,
     private_home: bool,
+    home_mounts: &[&[Mount]],
     verbose: bool,
 ) -> Vec<Mount> {
     let mut paths = if private_home {
@@ -2725,12 +3022,29 @@ fn discover_command_binary(
     // target text so bun's app-root heuristic (dirname of invoked exe)
     // can find package.json in adjacent directories.
     let mut mounts = Vec::new();
-    for path in paths {
+    for mut path in paths {
         // Check if this path is a symlink on the host.
         let is_symlink = path
             .symlink_metadata()
             .map(|m| m.is_symlink())
             .unwrap_or(false);
+        // A path an earlier home mount exposes as the host's own directory
+        // is already visible, symlinks included. Binding over it again can
+        // fail: the codex standalone installer's `~/.codex/.../current` is
+        // an absolute symlink, and bwrap cannot create a mount point
+        // through it. Only a terminal directory whose real path leaves
+        // that mount still needs a bind, made at the real path.
+        if exposed_by_self_bind(home_mounts, &path) {
+            match path.canonicalize() {
+                Ok(real)
+                    if !is_symlink
+                        && !exposed_by_self_bind(home_mounts, &real) =>
+                {
+                    path = real;
+                }
+                _ => continue,
+            }
+        }
         if is_symlink {
             // Read the symlink target text verbatim. The target may be
             // relative (e.g., "../share/prime-agent/bin/prime-agent")
@@ -2774,6 +3088,21 @@ fn discover_command_binary(
         }
     }
     mounts
+}
+
+/// Whether the most specific of `mounts` covering `path` binds the host
+/// directory onto itself, so `path` already appears as on the host.
+fn exposed_by_self_bind(mounts: &[&[Mount]], path: &Path) -> bool {
+    let covering = mounts
+        .iter()
+        .flat_map(|group| group.iter())
+        .filter(|m| path.starts_with(m.dest()))
+        .max_by_key(|m| m.dest().components().count());
+    matches!(
+        covering,
+        Some(Mount::Bind { src, dest } | Mount::RoBind { src, dest })
+            if src == dest
+    )
 }
 
 fn command_mount_path(path: &Path) -> PathBuf {
@@ -2931,11 +3260,23 @@ fn discover_kvm_at(kvm: &Path, verbose: bool) -> Vec<Mount> {
     }]
 }
 
-fn discover_docker() -> Vec<Mount> {
+fn discover_docker() -> (Vec<Mount>, Vec<(String, String)>) {
     let Some(sock) = super::docker_socket() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    discover_docker_paths(&sock, Path::new(WSL_DOCKER_DESKTOP_CLI_TOOLS))
+    let mounts =
+        discover_docker_paths(&sock, Path::new(WSL_DOCKER_DESKTOP_CLI_TOOLS));
+    if mounts.is_empty() {
+        return (mounts, Vec::new());
+    }
+    let endpoint = format!("unix://{}", sock.display());
+    (
+        mounts,
+        vec![
+            ("DOCKER_HOST".into(), endpoint.clone()),
+            ("CONTAINER_HOST".into(), endpoint),
+        ],
+    )
 }
 
 fn discover_docker_paths(sock: &Path, wsl_cli_tools: &Path) -> Vec<Mount> {
@@ -3344,6 +3685,23 @@ fn git_worktree_mounts(
     mounts
 }
 
+/// A writable, jail-owned file over mise's command-wrapper lock, when a
+/// read-only map in `extra` holds the lock's path (see
+/// [`super::mise_wrappers_lock`]).
+///
+/// This is not a user `--rw-map`, so it skips their rule that no read-write
+/// map may sit under a read-only one: that rule keeps a map from re-exposing
+/// read-only host data as writable, and this bind exposes no host data, only
+/// an empty file ai-jail owns. It follows the read-only map in `extra`, so it
+/// is emitted after it and wins, and Landlock grants write to that one file.
+fn mise_wrappers_lock_mount(extra: &[Mount], create: bool) -> Option<Mount> {
+    let (src, dest) = super::mise_wrappers_lock(create)?;
+    let under_read_only = extra.iter().any(|mount| {
+        matches!(mount, Mount::RoBind { dest: ro, .. } if dest.starts_with(ro))
+    });
+    under_read_only.then_some(Mount::Bind { src, dest })
+}
+
 fn extra_mounts(rw_maps: &[PathBuf], ro_maps: &[PathBuf]) -> Vec<Mount> {
     extra_mounts_with_check(rw_maps, ro_maps, super::path_exists)
 }
@@ -3415,7 +3773,45 @@ fn extra_mounts_with_check(
         }
     }
 
-    mounts
+    // bwrap applies mounts in order and the later mount wins, so a nested
+    // destination must be emitted AFTER its ancestor (#183). Stable sorting
+    // keeps insertion order for maps of the same destination.
+    mounts.sort_by_key(|mount| mount.dest().components().count());
+
+    // A same-path bind is redundant only if the effective earlier mount
+    // already exposes that host subtree with the same writability. Skipping
+    // it also avoids binding over an already-exposed symlink (#196).
+    // Consult the nearest retained destination, including equal destinations:
+    // an intervening alternate-source map may have replaced the subtree, so
+    // a more distant same-path ancestor alone does not cover the child.
+    let mut retained: Vec<Mount> = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let redundant =
+            match &mount {
+                Mount::Bind { src, dest } | Mount::RoBind { src, dest }
+                    if src == dest =>
+                {
+                    retained
+                        .iter()
+                        .rev()
+                        .find(|previous| dest.starts_with(previous.dest()))
+                        .is_some_and(|previous| match (previous, &mount) {
+                            (Mount::Bind { src, dest }, Mount::Bind { .. })
+                            | (
+                                Mount::RoBind { src, dest },
+                                Mount::RoBind { .. },
+                            ) => src == dest,
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+        if !redundant {
+            retained.push(mount);
+        }
+    }
+
+    retained
 }
 
 /// Directory (inside the project) that holds the on-host upper and
@@ -3470,6 +3866,7 @@ fn overlay_storage_name(dest: &Path) -> String {
 fn overlay_mounts(
     overlay_maps: &[PathBuf],
     project_dir: &Path,
+    create_dirs: bool,
     verbose: bool,
 ) -> Result<(Vec<Mount>, Vec<Mount>), String> {
     if overlay_maps.is_empty() {
@@ -3520,9 +3917,10 @@ fn overlay_mounts(
         let base = storage_root.join(overlay_storage_name(dest));
         let upper = base.join("upper");
         let work = base.join("work");
-        if let Err(e) =
-            create_safe_overlay_dirs(&[&storage_root, &base, &upper, &work])
-        {
+        if let Err(e) = create_safe_overlay_dirs(
+            &[&storage_root, &base, &upper, &work],
+            create_dirs,
+        ) {
             return Err(format!(
                 "overlay map {}: cannot create layer storage {}: {e}",
                 dest.display(),
@@ -3558,7 +3956,9 @@ fn overlay_mounts(
     // accident, then hide the raw storage from inside the sandbox so
     // the agent cannot read or tamper with the upper/work layers
     // directly — it must go through the overlay mount at the dest.
-    write_overlay_gitignore(&storage_root);
+    if create_dirs {
+        write_overlay_gitignore(&storage_root);
+    }
     if verbose {
         output::verbose(&format!("Overlay maps: {} active", mounts.len()));
     }
@@ -3568,8 +3968,13 @@ fn overlay_mounts(
 
 /// Create each overlay component without ever following a pre-existing
 /// symlink. Overlay storage is host-writable state, so following one could
-/// write outside the project before bwrap starts.
-fn create_safe_overlay_dirs(paths: &[&Path]) -> std::io::Result<()> {
+/// write outside the project before bwrap starts. With `create` off
+/// (`--dry-run`), existing components are still validated and missing
+/// ones are left missing.
+fn create_safe_overlay_dirs(
+    paths: &[&Path],
+    create: bool,
+) -> std::io::Result<()> {
     for path in paths {
         match path.symlink_metadata() {
             Ok(metadata)
@@ -3580,6 +3985,9 @@ fn create_safe_overlay_dirs(paths: &[&Path]) -> std::io::Result<()> {
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    continue;
+                }
                 std::fs::create_dir(path)?;
                 let metadata = path.symlink_metadata()?;
                 if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -3994,13 +4402,13 @@ mod tests {
                         && w[1] == empty_str
                         && w[2] == masked_str
                 }),
-                "expected glob-expanded mask for {}; args: {args:?}",
+                "expected glob-expanded mask for {}",
                 masked.display()
             );
         }
         assert!(
             !args.iter().any(|arg| arg.ends_with("public.txt")),
-            "non-matching files must not be masked; args: {args:?}"
+            "non-matching files must not be masked"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -4187,7 +4595,7 @@ mod tests {
             ..minimal_test_config()
         };
         let args = x11_dry_run_args(&config);
-        assert!(sets_env(&args, "DISPLAY", ":42"), "{args:?}");
+        assert!(sets_env(&args, "DISPLAY", ":42"));
     }
 
     #[test]
@@ -4201,8 +4609,8 @@ mod tests {
             ..minimal_test_config()
         };
         let args = x11_dry_run_args(&config);
-        assert!(!args.iter().any(|arg| arg == "DISPLAY"), "{args:?}");
-        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "DISPLAY"));
+        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix"));
     }
 
     #[test]
@@ -4216,8 +4624,8 @@ mod tests {
             ..minimal_test_config()
         };
         let args = x11_dry_run_args(&config);
-        assert!(!args.iter().any(|arg| arg == "DISPLAY"), "{args:?}");
-        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "DISPLAY"));
+        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix"));
     }
 
     #[test]
@@ -4439,6 +4847,7 @@ mod tests {
             SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
         let config = Config {
             allow_hosts: vec!["api.anthropic.com".into()],
+            allow_private_hosts: vec!["git.internal.example".into()],
             ..minimal_test_config()
         };
         let sources = MountSources::from_guard(&guard);
@@ -4484,8 +4893,14 @@ mod tests {
             .position(|w| w[0] == "--allow-host")
             .expect("expected --allow-host in wrapper args");
         assert_eq!(args[host_pos + 1], "api.anthropic.com");
+        let private_host_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--allow-private-host")
+            .expect("expected --allow-private-host in wrapper args");
+        assert_eq!(args[private_host_pos + 1], "git.internal.example");
         // The forced proxy env names the in-sandbox bridge port, and
-        // no_proxy is emptied.
+        // Linux loopback belongs to the private network namespace, so local
+        // client/server traffic bypasses the proxy without reaching the host.
         let url = format!("http://127.0.0.1:{}", crate::proxy::BRIDGE_PORT);
         assert!(args.windows(3).any(|w| {
             w[0] == "--setenv" && w[1] == "http_proxy" && w[2] == url
@@ -4494,7 +4909,9 @@ mod tests {
             w[0] == "--setenv" && w[1] == "HTTPS_PROXY" && w[2] == url
         }));
         assert!(args.windows(3).any(|w| {
-            w[0] == "--setenv" && w[1] == "no_proxy" && w[2].is_empty()
+            w[0] == "--setenv"
+                && w[1] == "no_proxy"
+                && w[2] == "127.0.0.1,localhost,::1"
         }));
         // The outer proxy's own TCP port never appears.
         assert!(
@@ -4526,6 +4943,18 @@ mod tests {
 
     #[test]
     fn forward_port_dry_run_mounts_socket_and_forces_wrapper() {
+        // `http_proxy` and friends are on the default inherit allowlist,
+        // so a tester shell exporting them would leak `--setenv`
+        // entries into the dry-run argv. Strip them for a hermetic run.
+        let _env = ENV_LOCK.lock().unwrap();
+        let _http_proxy = EnvVarGuard::remove("http_proxy");
+        let _https_proxy = EnvVarGuard::remove("https_proxy");
+        let _all_proxy = EnvVarGuard::remove("all_proxy");
+        let _no_proxy = EnvVarGuard::remove("no_proxy");
+        let _http_proxy_upper = EnvVarGuard::remove("HTTP_PROXY");
+        let _https_proxy_upper = EnvVarGuard::remove("HTTPS_PROXY");
+        let _all_proxy_upper = EnvVarGuard::remove("ALL_PROXY");
+        let _no_proxy_upper = EnvVarGuard::remove("NO_PROXY");
         let guard =
             SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
         let config = Config {
@@ -4540,7 +4969,10 @@ mod tests {
             &sources,
             false,
             None,
-            &[(49374, sock.clone())],
+            &crate::sandbox::BridgeSockets {
+                forward: vec![(49374, sock.clone())],
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -4576,6 +5008,48 @@ mod tests {
     }
 
     #[test]
+    fn forward_port_under_filtered_egress_exempts_loopback_from_proxy() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            forward_ports: vec![49374],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let args = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            Some(Path::new("/tmp/ai-jail-proxy-test.sock")),
+            &crate::sandbox::BridgeSockets {
+                forward: vec![(
+                    49374,
+                    PathBuf::from("/tmp/ai-jail-forward-test.49374.sock"),
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for key in ["no_proxy", "NO_PROXY"] {
+            assert!(
+                args.windows(3).any(|w| {
+                    w[0] == "--setenv"
+                        && w[1] == key
+                        && w[2] == "127.0.0.1,localhost,::1"
+                }),
+                "{key}"
+            );
+        }
+        let url = format!("http://127.0.0.1:{}", crate::proxy::BRIDGE_PORT);
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "http_proxy" && w[2] == url
+        }));
+    }
+
+    #[test]
     fn forward_port_without_its_socket_fails_closed() {
         let guard =
             SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
@@ -4590,9 +5064,84 @@ mod tests {
             &sources,
             false,
             None,
-            &[(49374, PathBuf::from("/tmp/only-one.sock"))],
+            &crate::sandbox::BridgeSockets {
+                forward: vec![(49374, PathBuf::from("/tmp/only-one.sock"))],
+                ..Default::default()
+            },
         );
         assert!(result.unwrap_err().contains("--forward-port 8080"));
+    }
+
+    #[test]
+    fn publish_port_dry_run_mounts_socket_and_forces_wrapper() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            publish_ports: vec![4096],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let sock = PathBuf::from("/tmp/ai-jail-publish-test.4096.sock");
+        let args = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets {
+                publish: vec![(4096, sock.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // The private netns stays: only the named port crosses it.
+        assert!(args.iter().any(|arg| arg == "--unshare-net"));
+        let tmpfs_tmp = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
+            .expect("expected /tmp tmpfs mount");
+        let dest = crate::proxy::publish_in_sandbox_path(4096)
+            .display()
+            .to_string();
+        let socket_mount = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == sock.display().to_string()
+                    && w[2] == dest
+            })
+            .expect("expected publish socket bind mount");
+        assert!(socket_mount > tmpfs_tmp);
+        // The wrapper is forced (it spawns the bridge) and sees the port.
+        assert!(args.iter().any(|arg| arg == "--landlock-exec"));
+        let pos = args
+            .iter()
+            .position(|arg| arg == "--publish-port")
+            .expect("expected --publish-port in wrapper args");
+        assert_eq!(args[pos + 1], "4096");
+        assert!(!args.iter().any(|arg| arg == "--forward-port"));
+        assert!(!args.iter().any(|arg| arg == "--proxy-bridge-port"));
+    }
+
+    #[test]
+    fn publish_port_without_its_socket_fails_closed() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            publish_ports: vec![4096],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let result = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+        );
+        assert!(result.unwrap_err().contains("--publish-port 4096"));
     }
 
     #[test]
@@ -4637,6 +5186,18 @@ mod tests {
 
     #[test]
     fn non_filtered_dry_run_has_no_proxy_wiring() {
+        // See `forward_port_dry_run_mounts_socket_and_forces_wrapper`:
+        // allowlisted proxy vars from the tester shell would otherwise
+        // appear as `--setenv` entries and fail this assertion.
+        let _env = ENV_LOCK.lock().unwrap();
+        let _http_proxy = EnvVarGuard::remove("http_proxy");
+        let _https_proxy = EnvVarGuard::remove("https_proxy");
+        let _all_proxy = EnvVarGuard::remove("all_proxy");
+        let _no_proxy = EnvVarGuard::remove("no_proxy");
+        let _http_proxy_upper = EnvVarGuard::remove("HTTP_PROXY");
+        let _https_proxy_upper = EnvVarGuard::remove("HTTPS_PROXY");
+        let _all_proxy_upper = EnvVarGuard::remove("ALL_PROXY");
+        let _no_proxy_upper = EnvVarGuard::remove("NO_PROXY");
         let guard =
             SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
         let config = minimal_test_config();
@@ -4696,7 +5257,7 @@ mod tests {
         });
         assert!(
             found,
-            "default behavior must auto-mask .ai-jail with the empty tempfile; args: {args:?}"
+            "default behavior must auto-mask .ai-jail with the empty tempfile"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -4733,7 +5294,7 @@ mod tests {
         });
         assert!(
             !found,
-            "no_hide_config=true must skip the auto-mask of .ai-jail; args: {args:?}"
+            "no_hide_config=true must skip the auto-mask of .ai-jail"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -4760,6 +5321,7 @@ mod tests {
         let mounts = discover_browser_state_mount(
             &config,
             Some(crate::config::BrowserProfile::Soft),
+            true,
             false,
         );
 
@@ -4776,6 +5338,48 @@ mod tests {
         assert!(
             expected.is_dir(),
             "soft profile should pre-create the state dir on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    /// `--dry-run` prints the soft profile's bind but must not create the
+    /// profile directory on the host.
+    #[test]
+    fn dry_run_does_not_create_browser_state_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let fake_home = std::env::temp_dir()
+            .join(format!("ai-jail-browser-dry-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_home);
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let _home = EnvVarGuard::set("HOME", fake_home.as_os_str());
+
+        let config = Config {
+            command: vec!["chromium".into()],
+            browser_profile: Some("soft".into()),
+            ..minimal_test_config()
+        };
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let output = dry_run(
+            &guard,
+            &config,
+            &fake_home,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+        )
+        .unwrap();
+
+        let state = fake_home.join(".local/share/ai-jail/browsers/chromium");
+        assert!(
+            output.contains(&state.display().to_string()),
+            "dry run should still show the profile bind: {output}"
+        );
+        assert!(
+            !fake_home.join(".local").exists(),
+            "dry run must not create {}",
+            state.display()
         );
 
         let _ = std::fs::remove_dir_all(&fake_home);
@@ -4800,6 +5404,7 @@ mod tests {
         let mounts = discover_browser_state_mount(
             &config,
             Some(crate::config::BrowserProfile::Hard),
+            true,
             false,
         );
         assert!(
@@ -4855,7 +5460,7 @@ mod tests {
         assert_eq!(
             occurrences, 1,
             "Exactly one --ro-bind for .ai-jail expected, got {occurrences}.\n\
-             Auto-mask dedup is broken — full args: {args:?}"
+             Auto-mask dedup is broken"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -4947,6 +5552,173 @@ mod tests {
 
         assert!(mounts.is_empty());
         assert_eq!(checked.into_inner(), vec![PathBuf::from("/missing")]);
+    }
+
+    #[test]
+    fn nested_extra_mounts_emit_parent_first_so_children_win() {
+        // Regression for #183: bwrap gives the later mount precedence, so a
+        // child destination emitted before an ancestor mount is silently
+        // shadowed by it. The auto-injected toolchain cache map for
+        // `~/.cache` is appended after user maps, which is exactly how a
+        // user `--rw-map ~/.cache/deno` was lost.
+        let parent_src = PathBuf::from("/store/xdg");
+        let parent_dest = PathBuf::from("/home/u/.cache");
+        let child_src = PathBuf::from("/home/u/.cache/deno");
+        let mounts = extra_mounts_with_check(
+            // Insertion order is the bug's shape: child listed first, the
+            // auto-injected parent (appended later) second.
+            &[
+                child_src.clone(),
+                format!("{}:{}", parent_src.display(), parent_dest.display())
+                    .into(),
+            ],
+            &[],
+            |_| true,
+        );
+
+        let parent_index = mounts
+            .iter()
+            .position(|m| m.dest() == parent_dest)
+            .expect("parent mount present");
+        let child_index = mounts
+            .iter()
+            .position(|m| m.dest() == child_src)
+            .expect("child mount present");
+        assert!(
+            parent_index < child_index,
+            "parent must be mounted before the nested child ({mounts:?})"
+        );
+    }
+
+    #[test]
+    fn same_path_map_under_a_same_path_ancestor_is_dropped() {
+        // Regression for #196: with the parent-first sort, a file map
+        // whose host path is a symlink (e.g. ~/.local/bin/claude) lands
+        // after the auto-injected directory map of its parent
+        // (~/.local/bin, from mise_auto_map_dirs), and bwrap refuses to
+        // "mount on symlink destination". The inner same-path bind is
+        // redundant — the ancestor's mount already brings the subtree in —
+        // so it is dropped instead.
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/home/u/.local/bin/claude"),
+                PathBuf::from("/home/u/.local/bin"),
+            ],
+            |_| true,
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.dest() == Path::new("/home/u/.local/bin")),
+            "ancestor dir mount must remain: {mounts:?}"
+        );
+        assert!(
+            !mounts
+                .iter()
+                .any(|m| m.dest() == Path::new("/home/u/.local/bin/claude")),
+            "redundant inner mount must be dropped: {mounts:?}"
+        );
+    }
+
+    #[test]
+    fn same_path_dedupe_keeps_alternate_destination_parent() {
+        // An inner same-path mount is not redundant when its ancestor has
+        // an alternate destination (source != destination): the in-sandbox
+        // subtree then shows the other source, not the host path. This is
+        // the #183 toolchain-cache shape and both mounts must survive.
+        let mounts = extra_mounts_with_check(
+            &[
+                PathBuf::from("/home/u/.cache/deno"),
+                PathBuf::from("/store/xdg:/home/u/.cache"),
+            ],
+            &[],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 2, "{mounts:?}");
+    }
+
+    #[test]
+    fn same_path_dedupe_keeps_child_below_redirected_ancestor() {
+        // The outer same-path map does not make the child redundant:
+        // the intervening alternate source replaces that subtree.
+        for writable in [false, true] {
+            let maps = vec![
+                PathBuf::from("/home/u/config/nested/settings"),
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/store/defaults:/home/u/config/nested"),
+            ];
+            let mounts = if writable {
+                extra_mounts_with_check(&maps, &[], |_| true)
+            } else {
+                extra_mounts_with_check(&[], &maps, |_| true)
+            };
+            let destinations: Vec<_> =
+                mounts.iter().map(|mount| mount.dest()).collect();
+            assert_eq!(
+                destinations,
+                vec![
+                    Path::new("/home/u/config"),
+                    Path::new("/home/u/config/nested"),
+                    Path::new("/home/u/config/nested/settings"),
+                ],
+                "child must override the alternate source (writable={writable})"
+            );
+        }
+    }
+
+    #[test]
+    fn same_path_dedupe_honors_the_last_mount_at_equal_depth() {
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/store/defaults:/home/u/config/nested"),
+                PathBuf::from("/home/u/config/nested"),
+            ],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 3, "{mounts:?}");
+
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/store/defaults:/home/u/config"),
+                PathBuf::from("/home/u/config/nested"),
+            ],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 3, "{mounts:?}");
+
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/store/defaults:/home/u/config"),
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/home/u/config/nested"),
+            ],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 2, "{mounts:?}");
+    }
+
+    #[test]
+    fn same_path_dedupe_drops_writable_inner_over_writable_ancestor() {
+        // The rw twin of the #196 shape: a same-path rw file under a
+        // same-path rw directory bind is likewise redundant.
+        // (Writability-mismatched overlaps never reach this dedupe: the
+        // ro/rw overlap guard above rejects them first.)
+        let mounts = extra_mounts_with_check(
+            &[
+                PathBuf::from("/home/u/.local/share/claude/key"),
+                PathBuf::from("/home/u/.local/share/claude"),
+            ],
+            &[],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 1, "{mounts:?}");
+        assert_eq!(mounts[0].dest(), Path::new("/home/u/.local/share/claude"));
     }
 
     #[test]
@@ -5419,6 +6191,78 @@ mod tests {
     }
 
     #[test]
+    fn command_binary_skips_paths_exposed_by_home_bind() {
+        // codex standalone installer: `~/.codex` is already bound, and its
+        // `current` symlink is absolute. A ro-bind through it made bwrap
+        // abort with "Can't mkdir .../current/bin".
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-bwrap-cmd-home-dirlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let codex_dir = home.join(".codex");
+        let standalone = codex_dir.join("packages/standalone");
+        let release_bin = standalone.join("releases/0.1/bin");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&release_bin).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = release_bin.join("codex");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &target,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let current = standalone.join("current");
+        std::os::unix::fs::symlink(standalone.join("releases/0.1"), &current)
+            .unwrap();
+        let launcher = bin.join("codex");
+        std::os::unix::fs::symlink(current.join("bin/codex"), &launcher)
+            .unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _path = EnvVarGuard::set("PATH", prepend_path(&bin));
+        let config = Config {
+            command: vec!["codex".into()],
+            private_home: Some(true),
+            ..minimal_test_config()
+        };
+        let home_mounts = vec![
+            Mount::Tmpfs { dest: home.clone() },
+            Mount::Bind {
+                src: codex_dir.clone(),
+                dest: codex_dir.clone(),
+            },
+        ];
+
+        let mounts =
+            discover_command_binary(&config, true, &[&home_mounts, &[]], false);
+
+        let dests: Vec<&Path> = mounts.iter().map(Mount::dest).collect();
+        assert_eq!(dests, vec![launcher.as_path()]);
+
+        // When `current` leaves the bound directory, the release is bound
+        // at its real path, which the exposed symlink then resolves to.
+        let outside = home.join("opt/codex-0.1");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::rename(release_bin.parent().unwrap(), &outside).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(&outside, &current).unwrap();
+        let mounts =
+            discover_command_binary(&config, true, &[&home_mounts, &[]], false);
+        let real_bin = outside.join("bin");
+        let dests: Vec<&Path> = mounts.iter().map(Mount::dest).collect();
+        assert_eq!(dests, vec![launcher.as_path(), real_bin.as_path()]);
+        assert!(matches!(
+            &mounts[1],
+            Mount::RoBind { src, .. } if *src == real_bin
+        ));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn private_home_skips_command_paths_under_bound_dir() {
         // Regression for #138: with ai-memory and the Claude installer
         // symlink both in ~/.local/bin, binding `~/.local/bin/claude` after
@@ -5666,9 +6510,34 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_masks_user_supplied_env_values() {
+        let args: Vec<String> = [
+            "/usr/bin/bwrap",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/local/bin:/usr/bin",
+            "--setenv",
+            "API_TOKEN",
+            "s3cr3t-value",
+            "--",
+            "/bin/bash",
+        ]
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect();
+        let output =
+            format_dry_run_args_redacting(&args, &["API_TOKEN".to_string()]);
+        assert!(output.contains("API_TOKEN <redacted>"), "{output}");
+        assert!(!output.contains("s3cr3t-value"), "{output}");
+        // Values the sandbox derives (the inherited PATH) stay visible.
+        assert!(output.contains("/usr/local/bin:/usr/bin"), "{output}");
+    }
+
+    #[test]
     fn format_dry_run_empty() {
         let args: Vec<String> = vec![];
-        let output = format_dry_run_args(&args);
+        let output = format_dry_run_args_redacting(&args, &[]);
         assert!(output.is_empty());
     }
 
@@ -6030,9 +6899,13 @@ mod tests {
     #[test]
     fn overlay_mounts_creates_layers_and_hide() {
         let (project, source) = overlay_test_dirs("create");
-        let (mounts, hide) =
-            overlay_mounts(std::slice::from_ref(&source), &project, false)
-                .unwrap();
+        let (mounts, hide) = overlay_mounts(
+            std::slice::from_ref(&source),
+            &project,
+            true,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(mounts.len(), 1);
         match &mounts[0] {
@@ -6074,7 +6947,7 @@ mod tests {
         let child = source.join("sub");
         std::fs::create_dir_all(&child).unwrap();
         let maps = vec![source.clone(), child];
-        let err = overlay_mounts(&maps, &project, false).unwrap_err();
+        let err = overlay_mounts(&maps, &project, true, false).unwrap_err();
         assert!(err.contains("overlaps"), "got: {err}");
         let _ = std::fs::remove_dir_all(project.parent().unwrap());
     }
@@ -6085,9 +6958,13 @@ mod tests {
         // writable original.
         let (project, _source) = overlay_test_dirs("missing");
         let missing = project.join("does-not-exist");
-        let err =
-            overlay_mounts(std::slice::from_ref(&missing), &project, false)
-                .unwrap_err();
+        let err = overlay_mounts(
+            std::slice::from_ref(&missing),
+            &project,
+            true,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("not found"), "got: {err}");
         let _ = std::fs::remove_dir_all(project.parent().unwrap());
     }
@@ -6109,11 +6986,45 @@ mod tests {
         std::os::unix::fs::symlink(&outside, project.join(OVERLAY_STORAGE_DIR))
             .unwrap();
 
-        let err =
-            overlay_mounts(std::slice::from_ref(&source), &project, false)
-                .unwrap_err();
+        let err = overlay_mounts(
+            std::slice::from_ref(&source),
+            &project,
+            true,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("storage root"));
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+
+        let _ = std::fs::remove_dir_all(project.parent().unwrap());
+    }
+
+    #[test]
+    fn dry_run_does_not_create_overlay_storage() {
+        let (project, source) = overlay_test_dirs("dry-run");
+        let mut config = minimal_test_config();
+        config.overlay_maps = vec![source.clone()];
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+
+        let output = dry_run(
+            &guard,
+            &config,
+            &project,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+        )
+        .unwrap();
+
+        assert!(
+            output.contains("--overlay-src"),
+            "dry run should still show the overlay: {output}"
+        );
+        assert!(
+            !project.join(OVERLAY_STORAGE_DIR).exists(),
+            "dry run must not create overlay storage in the project"
+        );
 
         let _ = std::fs::remove_dir_all(project.parent().unwrap());
     }
@@ -6442,7 +7353,15 @@ mod tests {
             SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
         let project = PathBuf::from("/home/user/project");
 
-        let cmd = build(&guard, &config, &project, false, None, &[]).unwrap();
+        let cmd = build(
+            &guard,
+            &config,
+            &project,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+        )
+        .unwrap();
         let argv: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -6979,6 +7898,8 @@ mod tests {
             ("kimi", &[".kimi", ".kimi-code"]),
             ("gemini", &[".gemini"]),
             ("antigravity", &[".gemini"]),
+            ("agy", &[".gemini"]),
+            ("antigravity-cli", &[".gemini"]),
             ("grok", &[".grok"]),
             // jcode keeps credentials in ~/.jcode/auth.json and reads
             // provider env files from ~/.config/jcode on Linux, so both
@@ -6998,11 +7919,27 @@ mod tests {
             let mut config = minimal_test_config();
             config.command = vec![(*command).into()];
             assert_eq!(
-                command_state_paths(&config),
+                command_state_paths(&config)
+                    .iter()
+                    .map(|state| state.authority.relative)
+                    .collect::<Vec<_>>(),
                 *expected,
                 "state mapping mismatch for {command}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_multiple_harnesses_mount_each_state_root() {
+        let mut config = minimal_test_config();
+        config.command = vec!["ai-memory".into(), "run".into()];
+        config.runtime_harnesses = vec!["claude".into(), "codex".into()];
+        let paths = command_state_paths(&config)
+            .iter()
+            .map(|state| state.authority.relative)
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&".claude"));
+        assert!(paths.contains(&".codex"));
     }
 
     #[test]
@@ -7341,6 +8278,16 @@ mod tests {
                 "DBUS_SESSION_BUS_ADDRESS".into(),
                 "unix:path=/run/user/1000/bus".into(),
             )],
+            docker_env: vec![
+                (
+                    "DOCKER_HOST".into(),
+                    "unix:///run/user/1000/podman/podman.sock".into(),
+                ),
+                (
+                    "CONTAINER_HOST".into(),
+                    "unix:///run/user/1000/podman/podman.sock".into(),
+                ),
+            ],
             ssh_env: vec![(
                 "SSH_AUTH_SOCK".into(),
                 "/run/user/1000/ssh".into(),
@@ -7367,6 +8314,8 @@ mod tests {
             "DISPLAY",
             "XAUTHORITY",
             "DBUS_SESSION_BUS_ADDRESS",
+            "DOCKER_HOST",
+            "CONTAINER_HOST",
             "SSH_AUTH_SOCK",
             "CLAUDE_CONFIG_DIR",
             "PS1",
@@ -7430,6 +8379,44 @@ mod tests {
             args.windows(3)
                 .any(|w| w[0] == "--setenv" && w[1] == "PATH")
         );
+    }
+
+    #[test]
+    fn env_args_sets_login_name_from_passwd_by_default() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _user = EnvVarGuard::set("USER", "not-the-passwd-name");
+        let _logname = EnvVarGuard::remove("LOGNAME");
+        let name = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .unwrap()
+            .unwrap()
+            .name;
+
+        let args = env_args(false, &[]);
+        assert!(sets_env(&args, "USER", &name));
+        assert!(sets_env(&args, "LOGNAME", &name));
+        assert!(!sets_env(&args, "USER", "not-the-passwd-name"));
+    }
+
+    #[test]
+    fn env_args_login_name_yields_to_env_pass_and_inherit() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let args = env_args(false, &["USER=chosen".to_string()]);
+        let users: Vec<&String> = args
+            .windows(3)
+            .filter(|w| w[0] == "--setenv" && w[1] == "USER")
+            .map(|w| &w[2])
+            .collect();
+        assert_eq!(users, ["chosen"]);
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "LOGNAME")
+        );
+
+        // --inherit-env recreates the host's own values explicitly because
+        // the outer bwrap process is launched with an empty environment.
+        let _user = EnvVarGuard::set("USER", "host-user");
+        let args = env_args(true, &[]);
+        assert!(sets_env(&args, "USER", "host-user"));
     }
 
     #[test]
@@ -7619,6 +8606,20 @@ mod tests {
     }
 
     #[test]
+    fn trusted_system_binary_only_resolves_system_dirs() {
+        // Ownership is environment-dependent (rootless containers and the
+        // Nix build sandbox see root as the overflow uid), so only check
+        // what holds everywhere; the trust rule itself is covered by the
+        // trusted_binary_metadata tests.
+        if let Some(sh) = trusted_system_binary("sh") {
+            assert!(sh.is_absolute());
+        }
+        assert!(trusted_system_binary("ai-jail-no-such-binary").is_none());
+        // A name is never a path: no escaping the trusted directories.
+        assert!(trusted_system_binary("../bin/sh").is_none());
+    }
+
+    #[test]
     fn multi_user_nix_store_layout_is_trusted() {
         // Regression for #114. A standard multi-user store is root:nixbld
         // mode 1775 — group-writable — and Nix builds run as a nixbld
@@ -7655,11 +8656,9 @@ mod tests {
         assert!(!nix_store_metadata_is_protected(0, 0o1777));
         assert!(!nix_store_metadata_is_protected(65534, 0o1777));
         assert!(!nix_store_metadata_is_protected(65534, 0o777));
-        // Read-only store owned by someone else is still fine.
-        assert!(nix_store_metadata_is_protected(1000, 0o555));
-        // Single-user store the invoking user can write: the
-        // non-root-owned relaxation must not apply, or anyone running
-        // as that user could drop in a fake bwrap.
+        // Non-root ownership is refused even when the current mode is
+        // read-only: the owner can chmod it and replace a trusted binary.
+        assert!(!nix_store_metadata_is_protected(1000, 0o555));
         assert!(!nix_store_metadata_is_protected(1000, 0o755));
         assert!(!nix_store_metadata_is_protected(1000, 0o775));
     }
@@ -8102,6 +9101,72 @@ nameserver 8.8.8.8
     }
 
     #[test]
+    fn missing_bwrap_still_says_install_it() {
+        let msg = bwrap_lookup_error(&[], None);
+        assert!(msg.starts_with("bwrap (bubblewrap) not found"), "{msg}");
+        assert!(msg.contains("Install it"), "{msg}");
+    }
+
+    #[test]
+    fn untrusted_binary_reason_names_the_failed_rule() {
+        assert_eq!(
+            untrusted_binary_reason(false, 0, 0o755, false, Some(65534)),
+            "not a regular file"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 0, 0o644, false, Some(65534)),
+            "not executable (mode 0644)"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 0, 0o775, false, Some(65534)),
+            "writable by group or others (mode 0775)"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 1000, 0o755, true, Some(65534)),
+            "writable by group or others (mode 0755)"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 1000, 0o755, false, Some(65534)),
+            "owned by uid 1000, not root"
+        );
+        let overflow =
+            untrusted_binary_reason(true, 65534, 0o755, false, Some(65534));
+        assert!(overflow.starts_with("owned by uid 65534 (the overflow uid)"));
+        assert!(overflow.contains("user namespace"));
+    }
+
+    #[test]
+    fn rejected_bwrap_is_reported_as_found() {
+        let tmp = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-found.{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let bwrap = tmp.join("bwrap");
+        std::fs::write(&bwrap, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            &bwrap,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut rejected = Vec::new();
+        assert!(trusted_bwrap_candidate(&bwrap, &mut rejected).is_none());
+        // Seen twice (BWRAP_BIN and PATH), listed once.
+        assert!(trusted_bwrap_candidate(&bwrap, &mut rejected).is_none());
+        assert_eq!(rejected.len(), 1);
+        let line = &rejected[0].1;
+        assert!(
+            line.starts_with(&format!("{}: owned by uid", bwrap.display()))
+        );
+
+        let msg = bwrap_lookup_error(&rejected, None);
+        assert!(msg.contains("was found but failed"), "{msg}");
+        assert!(!msg.contains("Install it"), "{msg}");
+        assert!(msg.contains(line.as_str()), "{msg}");
+        let _ = std::fs::remove_file(&bwrap);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
     fn bwrap_bin_env_override_invalid_path_is_not_selected() {
         let _env = ENV_LOCK.lock().unwrap();
         let _bwrap_bin =
@@ -8146,7 +9211,7 @@ nameserver 8.8.8.8
         });
         assert!(
             bind_pos.is_some(),
-            "--bind for claude_dir not found in argv: {args:?}"
+            "--bind for claude_dir not found in argv"
         );
 
         let setenv_pos = args.windows(3).position(|w| {
@@ -8156,8 +9221,7 @@ nameserver 8.8.8.8
         });
         assert!(
             setenv_pos.is_some(),
-            "--setenv CLAUDE_CONFIG_DIR not found in argv: \
-             {args:?}"
+            "--setenv CLAUDE_CONFIG_DIR not found in argv"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -8189,5 +9253,62 @@ nameserver 8.8.8.8
             "CLAUDE_CONFIG_DIR must not appear when \
              claude_dir is None"
         );
+    }
+
+    #[test]
+    fn mise_wrappers_lock_is_bound_writable_after_the_read_only_data_map() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-mise-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("mise");
+        std::fs::create_dir_all(data.join("command-wrappers/bin")).unwrap();
+        let lock = data.join("command-wrappers/bin.lock");
+        std::fs::write(&lock, "").unwrap();
+        let _data = EnvVarGuard::set("MISE_DATA_DIR", &data);
+        let _xdg = EnvVarGuard::set("XDG_DATA_HOME", root.join("share"));
+        let own = root.join("share/ai-jail/cache/mise/command-wrappers.lock");
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let project = PathBuf::from("/home/user/project");
+        let args_for = |config: &Config| {
+            build_dry_run_args(
+                config,
+                &project,
+                guard.hosts_mount(),
+                guard.resolv_mount(),
+                guard.empty_path(),
+                false,
+            )
+            .unwrap()
+        };
+        let position = |args: &[String], flag: &str, a: &Path, b: &Path| {
+            let (a, b) = (a.display().to_string(), b.display().to_string());
+            args.windows(3)
+                .position(|w| w[0] == flag && w[1] == a && w[2] == b)
+        };
+
+        let mut config = minimal_test_config();
+        config.ro_maps = vec![data.clone()];
+        let args = args_for(&config);
+        let ro = position(&args, "--ro-bind", &data, &data)
+            .expect("the data dir is mapped read-only");
+        let rw = position(&args, "--bind", &own, &lock)
+            .expect("the lock is bound writable");
+        assert!(rw > ro, "the lock bind must follow the data map: {args:?}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "--landlock-rw-path"
+                && w[1] == lock.display().to_string()),
+            "Landlock must let mise write the lock: {args:?}"
+        );
+
+        // Without a read-only map over it (mise not mapped), no bind.
+        config.ro_maps.clear();
+        assert_eq!(position(&args_for(&config), "--bind", &own, &lock), None);
+        // Without the host lock (no wrappers configured), no bind.
+        config.ro_maps = vec![data.clone()];
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(position(&args_for(&config), "--bind", &own, &lock), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

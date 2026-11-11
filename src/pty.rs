@@ -17,7 +17,8 @@
 //! full control over screen recovery.
 //!
 //! By default output is rendered safely: terminal control queries and string
-//! commands are not passed from the sandbox to the host terminal. The
+//! commands are not passed from the sandbox to the host terminal, except a
+//! window title (OSC 0/1/2), which is rebuilt from printable text only. The
 //! `--terminal-passthrough` opt-in restores raw TUI terminal behavior.
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -386,8 +387,10 @@ impl<'a> IoLoop<'a> {
         // updates (OSC 0/1/2 — the tab keeps showing the launch command
         // instead of "opencode", #57), clipboard writes (OSC 52), and
         // color queries (OSC 10/11/12). The primary screen's raw
-        // pass-through carries these natively.
-        if now_alt {
+        // pass-through carries these natively; without passthrough the
+        // primary filter strips every OSC, so the forwarder runs there
+        // too and puts back the sanitized window title.
+        if now_alt || !self.terminal_passthrough {
             self.osc.feed(self.stdout, buf);
         }
 
@@ -498,6 +501,7 @@ fn io_loop(
     resize_redraw_key: Option<&[u8]>,
     terminal_passthrough: bool,
     status_bar: bool,
+    stdin_is_tty: bool,
 ) {
     let stdin_fd = std::io::stdin().as_raw_fd();
     let master_raw = master.as_raw_fd();
@@ -518,13 +522,15 @@ fn io_loop(
     }
     state.prime_terminal();
 
+    let mut fds = vec![PollFd::new(master_bfd, PollFlags::POLLIN)];
+    // Redirected stdin belongs to the child directly. Reading it here
+    // would steal its input, and polling an exhausted pipe would spin.
+    if stdin_is_tty {
+        fds.push(PollFd::new(stdin_bfd, PollFlags::POLLIN));
+    }
     loop {
         state.handle_sigwinch();
 
-        let mut fds = [
-            PollFd::new(stdin_bfd, PollFlags::POLLIN),
-            PollFd::new(master_bfd, PollFlags::POLLIN),
-        ];
         if status_bar && crate::statusbar::take_requests() {
             state.pending_redraw = true;
         }
@@ -541,7 +547,7 @@ fn io_loop(
 
         // Check master (child output) first for responsiveness.
         let mut should_break = false;
-        if let Some(revents) = fds[1].revents() {
+        if let Some(revents) = fds[0].revents() {
             if revents.contains(PollFlags::POLLIN) {
                 match nix::unistd::read(master_raw, &mut buf) {
                     Ok(0) => {
@@ -569,7 +575,7 @@ fn io_loop(
 
         // Status bar / resize-key flush when child is quiet.
         let child_quiet = !matches!(
-            fds[1].revents(),
+            fds[0].revents(),
             Some(r) if r.contains(PollFlags::POLLIN)
         );
         if child_quiet {
@@ -577,7 +583,7 @@ fn io_loop(
         }
 
         // stdin (user input) → PTY master.
-        if let Some(revents) = fds[0].revents()
+        if let Some(revents) = fds.get(1).and_then(|fd| fd.revents())
             && revents.contains(PollFlags::POLLIN)
         {
             match nix::unistd::read(stdin_fd, &mut buf) {
@@ -885,6 +891,10 @@ struct TerminalFilter {
     /// Continuation bytes still expected for the UTF-8 character in
     /// progress; while non-zero, `0x80..=0xbf` is character data.
     utf8_remaining: u8,
+    /// `0xc2` lead byte held back in Ground state until its continuation
+    /// arrives: `c2 80..=c2 9f` is a UTF-8-encoded C1 control and is
+    /// dropped like its raw 8-bit form.
+    c1_lead: bool,
 }
 
 impl TerminalFilter {
@@ -893,6 +903,7 @@ impl TerminalFilter {
             state: FilterState::Ground,
             pending: Vec::new(),
             utf8_remaining: 0,
+            c1_lead: false,
         }
     }
 
@@ -920,6 +931,32 @@ impl TerminalFilter {
     fn feed(&mut self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(data.len());
         for &b in data {
+            // UTF-8-encoded C1 controls (U+0080..=U+009F, bytes
+            // `c2 80..=c2 9f`): a terminal that honours UTF-8 C1 acts on
+            // them exactly like the raw 8-bit forms this filter drops,
+            // so the pair is dropped too. The `c2` lead is held back in
+            // Ground until the continuation decides; a non-C1
+            // continuation (e.g. `c2 a0`, U+00A0) forwards both bytes.
+            if self.c1_lead {
+                self.c1_lead = false;
+                if (0x80..=0xbf).contains(&b) {
+                    self.utf8_remaining = 0;
+                    if (0x80..=0x9f).contains(&b) {
+                        continue;
+                    }
+                    out.push(0xc2);
+                    out.push(b);
+                    continue;
+                }
+                // Truncated sequence: the held lead is lone data and
+                // `b` stands on its own.
+                out.push(0xc2);
+                self.utf8_remaining = 0;
+            } else if matches!(self.state, FilterState::Ground) && b == 0xc2 {
+                self.c1_lead = true;
+                self.utf8_remaining = 1;
+                continue;
+            }
             if self.utf8_char_byte(b) {
                 // Character data: never an introducer or terminator.
                 match self.state {
@@ -1075,6 +1112,10 @@ const OSC_MAX_LEN: usize = 1 << 20;
 /// forwarded.
 const OSC_FORWARD_CMDS: &[&[u8]] = &[b"0", b"1", b"2", b"52"];
 
+/// Longest window title (in bytes) forwarded without
+/// `--terminal-passthrough`; longer ones are dropped.
+const OSC_TITLE_MAX_LEN: usize = 1024;
+
 /// Where the OSC scanner is within a (possibly read-spanning) sequence.
 enum OscState {
     /// Not inside a candidate sequence.
@@ -1100,18 +1141,22 @@ enum OscState {
 /// State persists across reads on purpose: a base64 OSC 52 selection
 /// can easily exceed a single 8 KiB read, so a stateless per-read scan
 /// (like [`forward_terminal_queries`]) would miss split sequences.
+///
+/// Without `--terminal-passthrough` only window titles get through, and
+/// only as rebuilt by [`OscForwarder::sanitized_title`]: clipboard
+/// access and color queries stay behind the opt-in.
 struct OscForwarder {
     state: OscState,
     buf: Vec<u8>,
-    enabled: bool,
+    passthrough: bool,
 }
 
 impl OscForwarder {
-    fn new(enabled: bool) -> Self {
+    fn new(passthrough: bool) -> Self {
         Self {
             state: OscState::Ground,
             buf: Vec::new(),
-            enabled,
+            passthrough,
         }
     }
 
@@ -1121,12 +1166,46 @@ impl OscForwarder {
     }
 
     /// Forward the captured sequence only if its OSC command number is
-    /// in the allowlist; always reset afterwards.
+    /// in the allowlist (with passthrough) or it is a safe window title
+    /// (without); always reset afterwards.
     fn flush(&mut self, fd: i32) {
-        if self.enabled && Self::is_forwardable(&self.buf) {
-            write_all_raw(fd, &self.buf);
+        if self.passthrough {
+            if Self::is_forwardable(&self.buf) {
+                write_all_raw(fd, &self.buf);
+            }
+        } else if let Some(title) = Self::sanitized_title(&self.buf) {
+            write_all_raw(fd, &title);
         }
         self.reset();
+    }
+
+    /// A complete OSC 0/1/2 (set icon name / window title) rebuilt as
+    /// `ESC ] <cmd> ; <text> BEL`, or `None` unless the text is valid
+    /// UTF-8 of at most [`OSC_TITLE_MAX_LEN`] bytes with no C0, DEL or
+    /// C1 control. Setting a title is display-only; reading one back
+    /// (`CSI 21 t`) is a query and stays filtered.
+    fn sanitized_title(buf: &[u8]) -> Option<Vec<u8>> {
+        let body = buf.strip_prefix(b"\x1b]")?;
+        let body = body
+            .strip_suffix(b"\x07")
+            .or_else(|| body.strip_suffix(b"\x1b\\"))?;
+        let sep = body.iter().position(|&b| b == b';')?;
+        let (cmd, text) = (&body[..sep], &body[sep + 1..]);
+        if !matches!(cmd, b"0" | b"1" | b"2") || text.len() > OSC_TITLE_MAX_LEN
+        {
+            return None;
+        }
+        let text = std::str::from_utf8(text).ok()?;
+        if text.chars().any(char::is_control) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(body.len() + 3);
+        out.extend_from_slice(b"\x1b]");
+        out.extend_from_slice(cmd);
+        out.push(b';');
+        out.extend_from_slice(text.as_bytes());
+        out.push(0x07);
+        Some(out)
     }
 
     /// Inspect a captured `ESC ] <cmd> (;|terminator) …` buffer and
@@ -1323,12 +1402,14 @@ pub fn run_with_config(
     config: &crate::config::Config,
     status_bar: bool,
 ) -> Result<i32, String> {
+    let supervision_gate = crate::signals::wrap_supervised_command(cmd)?;
     run_with_passthrough(
         pty,
         cmd,
         resize_redraw_key,
         config.terminal_passthrough_enabled(),
         status_bar,
+        supervision_gate,
     )
 }
 
@@ -1338,6 +1419,7 @@ fn run_with_passthrough(
     resize_redraw_key: Option<&[u8]>,
     terminal_passthrough: bool,
     status_bar: bool,
+    supervision_gate: crate::signals::SupervisionGate,
 ) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
 
@@ -1364,11 +1446,16 @@ fn run_with_passthrough(
     // Reserve a row only when the status overlay is active.
     set_initial_size(&master, if status_bar { rows - 1 } else { rows }, cols);
 
-    // Enter raw mode on real stdin
-    let saved = enter_raw_mode()?;
-    let raw_mode_guard = RawModeGuard::new(saved);
+    // Only interactive stdin needs raw mode. A pipe/file stays inherited by
+    // the child, including its natural EOF, while output still uses the PTY.
+    let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let raw_mode_guard = if stdin_is_tty {
+        Some(RawModeGuard::new(enter_raw_mode()?))
+    } else {
+        None
+    };
 
-    // Configure child to use PTY slave as stdin/stdout/stderr
+    // Configure terminal stdio without replacing redirected stdin.
     let slave_raw = slave.as_raw_fd();
     unsafe {
         cmd.pre_exec(move || {
@@ -1381,7 +1468,9 @@ fn run_with_passthrough(
             if nix::libc::ioctl(slave_raw, nix::libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            nix::libc::dup2(slave_raw, 0);
+            if stdin_is_tty {
+                nix::libc::dup2(slave_raw, 0);
+            }
             nix::libc::dup2(slave_raw, 1);
             nix::libc::dup2(slave_raw, 2);
             if slave_raw > 2 {
@@ -1392,12 +1481,9 @@ fn run_with_passthrough(
     }
 
     // Spawn child
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start sandbox: {e}"))?;
+    let child = crate::signals::spawn_supervised(cmd, supervision_gate)?;
 
     let pid = child.id() as i32;
-    crate::signals::set_child_pid(pid);
     MASTER_FD.store(master_raw, Ordering::SeqCst);
     STATUS_BAR_ACTIVE.store(status_bar, Ordering::SeqCst);
 
@@ -1412,6 +1498,7 @@ fn run_with_passthrough(
         resize_redraw_key,
         terminal_passthrough,
         status_bar,
+        stdin_is_tty,
     );
 
     // Clean up
@@ -1786,14 +1873,137 @@ mod tests {
         assert!(capture_osc52(&[&seq]).is_empty());
     }
 
-    #[test]
-    fn osc_title_and_clipboard_denied_without_passthrough() {
+    fn capture_filtered_osc(chunks: &[&[u8]]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
         let mut fwd = super::OscForwarder::new(false);
-        fwd.feed(w.as_raw_fd(), b"\x1b]2;title\x07\x1b]52;c;data\x07");
+        for chunk in chunks {
+            fwd.feed(w.as_raw_fd(), chunk);
+        }
         drop(w);
-        let mut out = [0; 1];
-        assert_eq!(nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0), 0);
+        let mut out = vec![0u8; 8192];
+        let n = nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0);
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn osc_clipboard_denied_and_title_kept_without_passthrough() {
+        let out = capture_filtered_osc(&[
+            b"\x1b]2;title\x07\x1b]52;c;data\x07\x1b]52;c;?\x07",
+        ]);
+        assert_eq!(out, b"\x1b]2;title\x07");
+    }
+
+    #[test]
+    fn osc_color_query_denied_without_passthrough() {
+        assert!(capture_filtered_osc(&[b"\x1b]11;?\x07"]).is_empty());
+    }
+
+    #[test]
+    fn osc_title_without_passthrough_is_rebuilt_with_bel() {
+        assert_eq!(capture_filtered_osc(&[b"\x1b]0;a\x1b\\"]), b"\x1b]0;a\x07");
+        assert_eq!(
+            capture_filtered_osc(&[b"\x1b]1;", b"icon\x07"]),
+            b"\x1b]1;icon\x07"
+        );
+        let utf8 = "\x1b]0;\u{2733} Claude Code\x07";
+        assert_eq!(capture_filtered_osc(&[utf8.as_bytes()]), utf8.as_bytes());
+    }
+
+    #[test]
+    fn osc_title_without_passthrough_drops_unsafe_text() {
+        // C0 control, DEL, a C1 control encoded as UTF-8, invalid UTF-8.
+        for seq in [
+            &b"\x1b]0;a\x08b\x07"[..],
+            b"\x1b]0;a\x7fb\x07",
+            b"\x1b]0;a\xc2\x9bb\x07",
+            b"\x1b]0;a\xffb\x07",
+        ] {
+            assert!(capture_filtered_osc(&[seq]).is_empty(), "{seq:?}");
+        }
+        let mut long = b"\x1b]2;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', super::OSC_TITLE_MAX_LEN + 1));
+        long.push(0x07);
+        assert!(capture_filtered_osc(&[&long]).is_empty());
+    }
+
+    #[test]
+    fn utf8_encoded_c1_controls_are_dropped() {
+        // A terminal that honours UTF-8 C1 acts on `c2 9b` (U+009B CSI)
+        // exactly like the raw 8-bit form the filter already drops, so
+        // the encoded form goes too — including across feed chunks.
+        let mut filter = super::TerminalFilter::new();
+        assert!(filter.feed(b"\xc2").is_empty());
+        // The pair is dropped; the would-be CSI body is literal text.
+        assert_eq!(filter.feed(b"\x9b[6n"), b"[6n");
+        for seq in [&b"\xc2\x80"[..], b"\xc2\x85", b"\xc2\x9f"] {
+            assert!(filter.feed(seq).is_empty(), "{seq:?}");
+        }
+        // Legitimate `c2` characters (U+00A0 and friends) pass, and the
+        // banner block characters (E2 96 90..9F) are untouched.
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\xc2\xa0"), b"\xc2\xa0");
+        assert_eq!(filter.feed("▐".as_bytes()), "▐".as_bytes());
+        // A held `c2` with no continuation is lone data: emitted as-is
+        // once the next byte proves the sequence truncated.
+        let mut filter = super::TerminalFilter::new();
+        assert!(filter.feed(b"\xc2").is_empty());
+        assert_eq!(filter.feed(b"x"), b"\xc2x");
+    }
+
+    /// Run one child-output chunk through the IO loop and return what
+    /// reaches the real terminal.
+    fn rendered_output(passthrough: bool, chunk: &[u8]) -> Vec<u8> {
+        let (master_r, master_w) = nix::unistd::pipe().unwrap();
+        let (out_r, out_w) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            master_w.as_raw_fd(),
+            24,
+            80,
+            None,
+            passthrough,
+            false,
+        );
+        io.stdout = out_w.as_raw_fd();
+        let _ = io.handle_master_read(chunk);
+        drop(out_w);
+        drop((master_r, master_w));
+        let mut out = vec![0u8; 8192];
+        let n = nix::unistd::read(out_r.as_raw_fd(), &mut out).unwrap_or(0);
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn primary_screen_forwards_title_but_not_clipboard_by_default() {
+        let out = rendered_output(
+            false,
+            b"before\x1b]0;my title\x07\x1b]52;c;ZGF0YQ==\x07after",
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\x1b]0;my title\x07"), "{text:?}");
+        assert!(!text.contains("]52;"), "{text:?}");
+        assert!(
+            text.contains("before") && text.contains("after"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn alt_screen_forwards_title_but_not_clipboard_by_default() {
+        let out = rendered_output(
+            false,
+            b"\x1b[?1049h\x1b]2;tui\x07\x1b]52;c;ZGF0YQ==\x07",
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\x1b]2;tui\x07"), "{text:?}");
+        assert!(!text.contains("]52;"), "{text:?}");
+    }
+
+    #[test]
+    fn primary_screen_title_passes_through_once_with_passthrough() {
+        let out = rendered_output(true, b"\x1b]0;raw\x07");
+        assert_eq!(out, b"\x1b]0;raw\x07");
     }
 
     #[test]

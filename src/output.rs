@@ -14,7 +14,14 @@ pub fn is_quiet() -> bool {
 }
 
 fn is_tty() -> bool {
-    io::stderr().is_terminal()
+    colors_enabled(
+        io::stderr().is_terminal(),
+        std::env::var_os("NO_COLOR").is_some(),
+    )
+}
+
+fn colors_enabled(is_terminal: bool, no_color: bool) -> bool {
+    is_terminal && !no_color
 }
 
 const RESET: &str = "\x1b[0m";
@@ -90,6 +97,33 @@ pub fn ok(msg: &str) {
     }
 }
 
+/// Security-sensitive migration result. Stable IDs make docs and support
+/// transcripts robust while the explanatory copy evolves.
+pub fn migration_notice(id: &str, msg: &str, warning: bool) {
+    let mut out = io::stderr().lock();
+    let rendered = render_migration_notice(id, msg, warning, is_tty());
+    let _ = writeln!(out, "{rendered}");
+}
+
+fn render_migration_notice(
+    id: &str,
+    msg: &str,
+    warning: bool,
+    ansi: bool,
+) -> String {
+    let id = escape_control_bytes(id);
+    let msg = escape_control_bytes(msg);
+    if warning && ansi {
+        format!("{BOLD}{YELLOW}⚠ {id}{RESET} {msg}")
+    } else if warning {
+        format!("⚠ {id} {msg}")
+    } else if ansi {
+        format!("{BOLD}{CYAN}✓ {id}{RESET} {msg}")
+    } else {
+        format!("✓ {id} {msg}")
+    }
+}
+
 pub fn verbose(msg: &str) {
     if QUIET.load(Ordering::SeqCst) {
         return;
@@ -128,12 +162,16 @@ pub fn dry_run_line(line: &str) {
 }
 
 /// Replace terminal control bytes in untrusted text with a visible-safe
-/// placeholder. Newlines, carriage returns, and tabs remain useful in normal
-/// diagnostics; all other C0 controls, DEL, and ESC are unsafe here.
+/// placeholder. This renderer is for values interpolated into one terminal
+/// line, so every control character, including line breaks and tabs, is unsafe.
 pub fn escape_control_bytes(s: &str) -> String {
     s.chars()
         .map(|ch| match ch {
-            '\n' | '\r' | '\t' | '\u{20}'..='\u{7e}' | '\u{80}'.. => ch,
+            '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '?',
+            '\u{20}'..='\u{7e}' | '\u{a0}'.. => ch,
             _ => '?',
         })
         .collect()
@@ -202,6 +240,11 @@ mod tests {
             escape_control_bytes("ok\x1b]52;secret\x07"),
             "ok?]52;secret?"
         );
+        assert_eq!(escape_control_bytes("a\u{202e}b\u{2028}c"), "a?b?c");
+        assert_eq!(
+            escape_control_bytes("line\ncarriage\rtab\t\u{0085}end"),
+            "line?carriage?tab??end"
+        );
     }
 
     #[test]
@@ -210,6 +253,29 @@ mod tests {
         assert!(warning_should_emit(false));
         assert!(!warning_should_emit(true));
         set_quiet(false);
+    }
+
+    #[test]
+    fn no_color_disables_ansi_on_terminals() {
+        assert!(colors_enabled(true, false));
+        assert!(!colors_enabled(true, true));
+        assert!(!colors_enabled(false, false));
+    }
+
+    #[test]
+    fn migration_warning_has_exact_plain_and_ansi_rendering() {
+        assert_eq!(
+            render_migration_notice("AJ-MIG-003", "reapprove", true, false),
+            "⚠ AJ-MIG-003 reapprove"
+        );
+        assert_eq!(
+            render_migration_notice("AJ-MIG-003", "reapprove", true, true),
+            "\x1b[1m\x1b[33m⚠ AJ-MIG-003\x1b[0m reapprove"
+        );
+        assert!(
+            !render_migration_notice("AJ-MIG-003", "x", true, false)
+                .contains('✓')
+        );
     }
 
     #[test]
