@@ -8,7 +8,7 @@
 # Usage:
 #   aivibe [--with-kaimon] [--kaimon-port N] [--monitor-repl] [--no-keyring]
 #          [--session-bus] [--skip-warm] [--no-terminal-passthrough]
-#          [--ai-jail PATH] [--dry-run] [--] [vibe args...]
+#          [--no-sandbox-notice] [--ai-jail PATH] [--dry-run] [--] [vibe args...]
 #
 # The Mistral API key is resolved in this order and passed into the
 # sandbox as MISTRAL_API_KEY:
@@ -17,6 +17,11 @@
 #   3. the GNOME keyring (read on the host, before entering the sandbox;
 #      --no-keyring skips this)
 # The keyring is never exposed to the sandbox — only the single key is.
+#
+# By default the agent is told it is jailed: vibe reads ~/.vibe/AGENTS.md as
+# user-level instructions every session, so aivibe overlays a generated
+# sandbox notice at that path read-only inside the jail (the host file is
+# never modified; existing content is kept). --no-sandbox-notice disables.
 #
 # Examples:
 #   aivibe                          # jailed vibe, filtered egress
@@ -31,7 +36,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -50,6 +55,7 @@ SESSION_BUS=0
 NO_TERMPASS=0
 SKIP_WARM=0
 DRY_RUN=0
+SANDBOX_NOTICE=1
 AI_JAIL_BIN="${AI_JAIL:-ai-jail}"
 VIBE_ARGS=()
 
@@ -62,6 +68,8 @@ while [ $# -gt 0 ]; do
         --monitor-repl) MONITOR_REPL=1 ;;
         --no-keyring) NO_KEYRING=1 ;;
         --no-terminal-passthrough) NO_TERMPASS=1 ;;
+        --sandbox-notice) SANDBOX_NOTICE=1 ;;
+        --no-sandbox-notice) SANDBOX_NOTICE=0 ;;
         --session-bus) SESSION_BUS=1 ;;
         --skip-warm) SKIP_WARM=1 ;;
         --ai-jail) [ $# -ge 2 ] || die "--ai-jail needs a path"; AI_JAIL_BIN=$2; shift ;;
@@ -283,6 +291,61 @@ if [ "$MONITOR_REPL" -eq 1 ]; then
     JAIL_ARGS+=(--env "AIVIBE_MON_NAME=$MON_NAME")
 fi
 
+# ---- sandbox notice (tell the agent it is jailed) ----------------------------
+# vibe reads $VIBE_HOME/AGENTS.md (~/.vibe/AGENTS.md) as user-level
+# instructions on every session, so the notice is overlaid at that exact
+# path read-only inside the jail via --map SRC:DEST. The mount exists only
+# in the sandbox: the host file is never modified, and if the host already
+# has ~/.vibe/AGENTS.md its content is concatenated in front of the notice
+# so nothing is lost. AIVIBE_SANDBOX=1 is the machine-readable marker.
+NOTICE_FILE=""
+cleanup_notice() {
+    if [ -n "$NOTICE_FILE" ]; then rm -f "$NOTICE_FILE"; NOTICE_FILE=""; fi
+}
+if [ "$SANDBOX_NOTICE" -eq 1 ]; then
+    if [ "$WITH_KAIMON" -eq 1 ]; then
+        NOTICE_NET="- **Network**: full host network (\`--network\`; required so the jailed Kaimon MCP server on 127.0.0.1:$KAIMON_PORT is reachable)."
+        NOTICE_MOUNTS_K="- \`~/.julia\` (read-only shared depot) and \`~/.config/kaimon\` (read-write), plus the jail-owned Julia depot at \`~/.cache/julia-jail\`."
+    else
+        NOTICE_NET="- **Network**: filtered egress through ai-jail's CONNECT proxy only; reachable hosts are the allowlist (api.mistral.ai plus the package registries). No other outbound sockets."
+        NOTICE_MOUNTS_K=""
+    fi
+    if [ "$SESSION_BUS" -eq 1 ]; then
+        NOTICE_BUS=" The systemd session bus is shared (\`--session-bus\`)."
+    else
+        NOTICE_BUS=""
+    fi
+    NOTICE_FILE="$(mktemp "${TMPDIR:-/tmp}/aivibe-sandbox-notice.XXXXXX")"
+    {
+        if [ -f "$HOME/.vibe/AGENTS.md" ]; then
+            cat "$HOME/.vibe/AGENTS.md"
+            printf '\n\n---\n\n'
+        fi
+        cat <<EOS
+## Sandbox notice (injected by aivibe)
+
+You are running inside an **ai-jail** sandbox (bubblewrap on Linux, Seatbelt
+on macOS), launched by the \`aivibe\` wrapper. The host is not visible except
+for the mounts listed below — do not try to read host paths outside them.
+
+- **Filesystem**: \`\$HOME\` is a fresh private tmpfs. Mounted from the host: the
+  project directory (read-write, at the same path), \`~/.vibe\` (read-write:
+  vibe config, skills, session history — this notice is overlaid at
+  \`~/.vibe/AGENTS.md\`, read-only), and the vibe tool venv (read-only).
+  $NOTICE_MOUNTS_K
+$NOTICE_NET
+- **Credentials**: only \`MISTRAL_API_KEY\` is passed in via the environment.
+  The GNOME keyring, SSH agent, and the rest of the host environment are not
+  exposed.$NOTICE_BUS
+- \`/tmp\` and \`/run\` are private tmpfs; anything written there is discarded
+  when the jail exits.
+- Machine-readable marker: \`AIVIBE_SANDBOX=1\` is set in the environment.
+EOS
+    } > "$NOTICE_FILE"
+    JAIL_ARGS+=(--map "$NOTICE_FILE:$HOME/.vibe/AGENTS.md")
+    JAIL_ARGS+=(--env "AIVIBE_SANDBOX=1")
+fi
+
 # ---- inner launcher (runs inside the sandbox) -------------------------------
 
 read -r -d '' INNER <<'EOS' || true
@@ -359,8 +422,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
         esac
     done
     [ -n "$KEY_SOURCE" ] && echo "api key source: $KEY_SOURCE"
+    if [ -n "$NOTICE_FILE" ]; then
+        echo "--- sandbox notice (overlaid at ~/.vibe/AGENTS.md, ro) ---"
+        cat "$NOTICE_FILE"
+    fi
     echo "--- inner script ---"
     printf '%s\n' "$INNER"
+    cleanup_notice
     exit 0
 fi
 
@@ -369,9 +437,13 @@ if [ -n "$KEY_SOURCE" ]; then
 fi
 
 if [ "$WITH_KAIMON" -eq 1 ]; then
-    exec "$AI_JAIL_BIN" "${JAIL_ARGS[@]}" bash -c "$INNER" aivibe "${VIBE_ARGS[@]}"
+    "$AI_JAIL_BIN" "${JAIL_ARGS[@]}" bash -c "$INNER" aivibe "${VIBE_ARGS[@]}"
+else
+    # No Kaimon: run vibe as the jail command directly. The wrapper is not
+    # needed, and ai-jail's per-command handling (notably the direct-terminal
+    # passthrough for vibe's TUI) keys off the command name.
+    "$AI_JAIL_BIN" "${JAIL_ARGS[@]}" "$VIBE_REAL" "${VIBE_ARGS[@]}"
 fi
-# No Kaimon: run vibe as the jail command directly. The wrapper is not
-# needed, and ai-jail's per-command handling (notably the direct-terminal
-# passthrough for vibe's TUI) keys off the command name.
-exec "$AI_JAIL_BIN" "${JAIL_ARGS[@]}" "$VIBE_REAL" "${VIBE_ARGS[@]}"
+rc=$?
+cleanup_notice
+exit "$rc"

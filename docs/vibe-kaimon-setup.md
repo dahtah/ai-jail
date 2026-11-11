@@ -134,7 +134,8 @@ toolchains feature — keep toolchains enabled). It is disposable:
 
 ```
 scripts/aivibe [--with-kaimon] [--kaimon-port N] [--no-keyring] [--session-bus]
-               [--skip-warm] [--ai-jail PATH] [--dry-run] [--] [vibe args...]
+               [--skip-warm] [--no-sandbox-notice] [--ai-jail PATH] [--dry-run]
+               [--] [vibe args...]
 ```
 
 - Plain mode (default): vibe runs jailed with the project directory as
@@ -213,6 +214,29 @@ keyring access). You should not need it: the default key resolution
 keyring rather than one key. It exists for workflows that genuinely
 require other session services.
 
+### Telling the agent it is jailed (on by default)
+
+The agent does not inherently know it is sandboxed — the `(jail)` shell
+prompt is invisible to it — so by default `aivibe` injects a **sandbox
+notice** into the session. vibe reads `$VIBE_HOME/AGENTS.md`
+(`~/.vibe/AGENTS.md`) as user-level instructions on every session, so the
+launcher generates a notice describing the actual restrictions (private
+tmpfs `$HOME`, which host paths are mounted and read-only vs read-write,
+the network posture, that only `MISTRAL_API_KEY` is exposed, that
+`/tmp` is disposable) and overlays it at `~/.vibe/AGENTS.md` **read-only
+inside the jail** via ai-jail's `--map SRC:DEST`:
+
+- the host `~/.vibe/AGENTS.md` is never modified — the overlay is a
+  sandbox-internal mount; if the host file exists, its content is
+  concatenated in front of the notice so nothing is lost;
+- the temp file holding the notice lives only for the duration of the
+  run and is deleted on exit;
+- `AIVIBE_SANDBOX=1` is also set in the jail environment as a
+  machine-readable marker for scripts/hooks.
+
+Disable with `--no-sandbox-notice` (e.g. if your own `~/.vibe/AGENTS.md`
+already documents the sandbox and you do not want the extra section).
+
 ## Security summary
 
 What this setup gives you:
@@ -223,6 +247,9 @@ What this setup gives you:
   a prompt-injected agent cannot plant code you would later run outside.
 - One credential visible (the Mistral API key, in `~/.vibe/.env`), not
   your keyring. GitHub/AWS/etc. credentials stay out (ai-jail defaults).
+- The agent is told it is jailed (sandbox notice in the session's
+  user-level instructions), so it does not waste turns probing host paths
+  that are not mounted.
 - Anything the agent installs lands in the disposable jail depot and
   only ever executes inside the sandbox.
 
