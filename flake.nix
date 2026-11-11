@@ -103,9 +103,12 @@
             pkgs.bubblewrap
           ];
 
-          # curl is required by tests/filtered_egress.rs to drive fixture
-          # traffic through the proxy bridge during checkPhase.
-          nativeCheckInputs = [ pkgs.curl ];
+          # Integration tests drive fixture traffic with curl and exercise
+          # the real Git credential helper.
+          nativeCheckInputs = [
+            pkgs.curl
+            pkgs.git
+          ];
 
           BWRAP_BIN = "${pkgs.bubblewrap}/bin/bwrap";
 

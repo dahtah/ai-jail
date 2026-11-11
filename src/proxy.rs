@@ -20,17 +20,22 @@
 // dead_code allowance for that target.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs,
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream,
+    ToSocketAddrs,
 };
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Hard cap on the CONNECT request (request line plus headers).
 const REQUEST_CAP: usize = 8 * 1024;
@@ -66,6 +71,10 @@ pub(crate) struct ProxyConfig {
     /// only themselves. Matching is case-insensitive and trailing-dot
     /// normalized (see [`allowlist_matches`]).
     pub allowlist: Vec<String>,
+    /// Trusted hosts allowed to resolve to private/CGNAT addresses. These
+    /// entries are also present in `allowlist`; this second list only grants
+    /// the narrow address-range exception.
+    pub allow_private_hosts: Vec<String>,
     /// Maximum simultaneous connections; excess is refused with 503.
     pub max_connections: usize,
     /// Timeout for dialing the CONNECT target.
@@ -90,12 +99,18 @@ pub(crate) struct ProxyConfig {
     /// self-signed fixture in tests/. Same rule as
     /// `danger_allow_private`: never config- or CLI-exposable.
     pub danger_extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    /// Interactive host prompt (`--prompt-hosts`): a CONNECT to a host
+    /// outside `allowlist` asks the user once per session instead of
+    /// being refused outright. The SSRF address-range guard still
+    /// applies to approved hosts.
+    pub prompt: Option<Arc<dyn HostPrompt>>,
 }
 
 impl ProxyConfig {
     pub(crate) fn new(allowlist: Vec<String>) -> Self {
         ProxyConfig {
             allowlist,
+            allow_private_hosts: Vec::new(),
             max_connections: 256,
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(10),
@@ -103,42 +118,221 @@ impl ProxyConfig {
             audit: None,
             secrets: Vec::new(),
             danger_extra_roots: Vec::new(),
+            prompt: None,
         }
+    }
+}
+
+/// Asks the user whether a host outside the allowlist may be reached.
+/// Runs on the connection's own thread, which blocks until it returns.
+pub(crate) trait HostPrompt: Send + Sync {
+    /// `internal` lists the host's private/CGNAT addresses (empty for a
+    /// public host): approving opens them for the rest of the session.
+    fn ask(&self, host: &str, port: u16, internal: &[IpAddr]) -> PromptAnswer;
+}
+
+/// The user's answer. Only `Allow` and `Deny` are remembered for the
+/// session; `NoAnswer` refuses the waiting connection(s) and the next
+/// connection to that host asks again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptAnswer {
+    Allow,
+    Deny,
+    NoAnswer,
+}
+
+/// Desktop-notification prompt (Linux): `notify-send --wait` with
+/// Allow/Deny actions. A dismissal, a missing or failing `notify-send`,
+/// or no answer within `timeout` are all `NoAnswer`.
+pub(crate) struct NotifySendPrompt {
+    /// Absolute path of a trusted `notify-send`.
+    pub program: PathBuf,
+    /// Command name shown in the notification title.
+    pub label: String,
+    pub timeout: Duration,
+}
+
+const NOTIFY_POLL: Duration = Duration::from_millis(100);
+/// How long a prompted `notify-send` gets to close its notification after
+/// SIGINT before it is killed outright.
+const NOTIFY_CLOSE_GRACE: Duration = Duration::from_millis(300);
+
+/// `notify-send` processes currently waiting for an answer.
+///
+/// SIGINT makes libnotify close its notification through its own daemon
+/// connection ("Wait cancelled, closing notification"); SIGKILL does not,
+/// which is why an unanswered critical prompt otherwise stays in the
+/// notification list until it is dismissed by hand.
+static PENDING_PROMPTS: std::sync::Mutex<Vec<nix::unistd::Pid>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_prompt(pid: nix::unistd::Pid) {
+    if let Ok(mut pending) = PENDING_PROMPTS.lock() {
+        pending.push(pid);
+    }
+}
+
+fn unregister_prompt(pid: nix::unistd::Pid) {
+    if let Ok(mut pending) = PENDING_PROMPTS.lock() {
+        pending.retain(|candidate| *candidate != pid);
+    }
+}
+
+/// Close the notifications of prompts still waiting when ai-jail exits, so
+/// no dead prompt is left behind for the session's operator.
+pub(crate) fn close_pending_prompts() {
+    let Ok(mut pending) = PENDING_PROMPTS.lock() else {
+        return;
+    };
+    for pid in pending.drain(..) {
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT);
+    }
+}
+
+/// Ask a prompted process to close its notification, then wait out the grace
+/// period before killing it.
+fn interrupt_then_kill(child: &mut std::process::Child) {
+    let pid =
+        nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
+    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT);
+    let deadline = Instant::now() + NOTIFY_CLOSE_GRACE;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(NOTIFY_POLL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl HostPrompt for NotifySendPrompt {
+    fn ask(&self, host: &str, port: u16, internal: &[IpAddr]) -> PromptAnswer {
+        let (summary, body) = notify_text(&self.label, host, port, internal);
+        // Outlive ai-jail's own deadline: the daemon must not expire the
+        // prompt before the connection it belongs to is decided.
+        let expire = self.timeout.saturating_add(NOTIFY_CLOSE_GRACE * 10);
+        let spawned = Command::new(&self.program)
+            .arg("--app-name=ai-jail")
+            .arg("--urgency=critical")
+            .arg(format!("--expire-time={}", expire.as_millis()))
+            .arg("--wait")
+            .arg("--action=allow=Allow")
+            .arg("--action=deny=Deny")
+            .arg(summary)
+            .arg(body)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = spawned else {
+            return PromptAnswer::NoAnswer;
+        };
+        let pid =
+            nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
+        register_prompt(pid);
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(NOTIFY_POLL);
+                }
+                _ => {
+                    interrupt_then_kill(&mut child);
+                    unregister_prompt(pid);
+                    return PromptAnswer::NoAnswer;
+                }
+            }
+        }
+        unregister_prompt(pid);
+        let mut reply = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut reply);
+        }
+        notify_reply(&reply)
+    }
+}
+
+/// Notification summary and body. An internal host is called out in the
+/// summary and its addresses are listed, since approving it opens part of
+/// the local network to the sandbox.
+fn notify_text(
+    label: &str,
+    host: &str,
+    port: u16,
+    internal: &[IpAddr],
+) -> (String, String) {
+    // A project config may choose the command name. Keep that untrusted text
+    // from adding markup or extra lines to an authorization prompt.
+    let label = if !label.is_empty()
+        && label.len() <= 80
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    {
+        label
+    } else {
+        "the sandboxed command"
+    };
+    if internal.is_empty() {
+        return (
+            format!("ai-jail: {label} wants to reach a new host"),
+            format!("{host}:{port}"),
+        );
+    }
+    let addresses: Vec<String> =
+        internal.iter().map(ToString::to_string).collect();
+    (
+        format!("ai-jail: {label} wants to reach an INTERNAL host"),
+        format!("{host}:{port}\nInternal address: {}", addresses.join(", ")),
+    )
+}
+
+/// `notify-send --wait` prints the invoked action's name, or nothing
+/// when the notification is dismissed or expires.
+fn notify_reply(reply: &str) -> PromptAnswer {
+    match reply.trim_end() {
+        "allow" => PromptAnswer::Allow,
+        "deny" => PromptAnswer::Deny,
+        _ => PromptAnswer::NoAnswer,
     }
 }
 
 /// Running proxy handle. Reports where the listeners are; see the
 /// module docs for the (process-exit) lifecycle.
 pub(crate) struct Proxy {
-    port: u16,
+    port: Option<u16>,
     unix_path: Option<PathBuf>,
 }
 
 impl Proxy {
-    /// Bind a TCP listener on 127.0.0.1:0 (random port) and, when
-    /// `unix_socket_path` is given, a Unix listener at that path
-    /// (mode 0600), serving both on dedicated accept threads.
+    /// Bind exactly one listener: a Unix socket (mode 0600) when a path is
+    /// supplied, otherwise a TCP listener on 127.0.0.1:0. Linux uses the Unix
+    /// endpoint across its private network namespace; macOS uses loopback.
     pub(crate) fn start(
         config: ProxyConfig,
         unix_socket_path: Option<&Path>,
     ) -> io::Result<Proxy> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = listener.local_addr()?.port();
-        let shared = Arc::new(Shared {
-            config,
-            active: AtomicUsize::new(0),
-        });
+        let shared = Arc::new(Shared::new(config));
 
-        let tcp_shared = Arc::clone(&shared);
-        thread::spawn(move || {
-            loop {
-                let stream = accept_next("proxy TCP listener", &mut || {
-                    listener.accept().map(|(stream, _)| stream)
-                });
-                let shared = Arc::clone(&tcp_shared);
-                thread::spawn(move || handle_conn(stream, shared));
-            }
-        });
+        let port = if unix_socket_path.is_none() {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let port = listener.local_addr()?.port();
+            let tcp_shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                loop {
+                    let stream = accept_next("proxy TCP listener", &mut || {
+                        listener.accept().map(|(stream, _)| stream)
+                    });
+                    let shared = Arc::clone(&tcp_shared);
+                    thread::spawn(move || handle_conn(stream, shared));
+                }
+            });
+            Some(port)
+        } else {
+            None
+        };
 
         let unix_path = if let Some(path) = unix_socket_path {
             // A stale socket from a previous launch would fail the bind.
@@ -169,6 +363,11 @@ impl Proxy {
 
     /// Loopback TCP port the proxy listens on.
     pub(crate) fn port(&self) -> u16 {
+        self.port.expect("proxy does not have a TCP listener")
+    }
+
+    /// Loopback TCP port, when one was bound.
+    pub(crate) fn tcp_port(&self) -> Option<u16> {
         self.port
     }
 
@@ -189,6 +388,35 @@ impl Drop for Proxy {
 struct Shared {
     config: ProxyConfig,
     active: AtomicUsize,
+    /// Session verdicts of the host prompt, keyed by normalized host.
+    /// Kept in memory only: a new session asks again.
+    decisions: Mutex<HashMap<String, Decision>>,
+    /// Wakes connections waiting on a `Pending` host.
+    decided: Condvar,
+}
+
+impl Shared {
+    fn new(config: ProxyConfig) -> Self {
+        Shared {
+            config,
+            active: AtomicUsize::new(0),
+            decisions: Mutex::new(HashMap::new()),
+            decided: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Pending,
+    /// `internal`: the approval covered private/CGNAT answers too.
+    Allow {
+        internal: bool,
+    },
+    Deny,
+    /// Outcome of an unanswered prompt; never stored, so the host is
+    /// asked again on its next connection.
+    NoAnswer,
 }
 
 /// Decrements the active-connection count when the handler returns.
@@ -317,18 +545,44 @@ fn handle_conn<S: ClientStream>(mut client: S, shared: Arc<Shared>) {
         }
     };
 
-    if !allowlist_matches(&shared.config.allowlist, &host) {
+    let allowlisted = allowlist_matches(&shared.config.allowlist, &host);
+    let prompting = !allowlisted
+        && shared.config.prompt.is_some()
+        && promptable_host(&host);
+    if !allowlisted && !prompting {
         audit_verdict(&shared, &host, port, "deny", "not-in-allowlist");
         reject(&mut client, &Reject::ForbiddenHost);
         return;
     }
 
-    let upstream = match connect_upstream(&host, port, &shared.config) {
-        Ok(stream) => stream,
+    // One resolution serves both the prompt and the dial (DNS pinning):
+    // the addresses the user approves are the ones dialed.
+    let addrs = match resolve(&host, port) {
+        Ok(addrs) => addrs,
         Err(why) => {
-            // Only policy refusals are verdicts; a failed resolution or
-            // dial is an upstream error, not a deny.
-            if matches!(why, Reject::ForbiddenRange) {
+            reject(&mut client, &why);
+            return;
+        }
+    };
+    let mut allow_reason = "in-allowlist";
+    let mut internal_ok = false;
+    if prompting {
+        match prompt_verdict(&shared, &host, port, &addrs) {
+            Some(Decision::Allow { internal }) => {
+                allow_reason = "prompt-allow";
+                internal_ok = internal;
+            }
+            Some(Decision::NoAnswer) => {
+                audit_verdict(&shared, &host, port, "deny", "prompt-no-answer");
+                reject(&mut client, &Reject::ForbiddenHost);
+                return;
+            }
+            Some(_) => {
+                audit_verdict(&shared, &host, port, "deny", "prompt-deny");
+                reject(&mut client, &Reject::ForbiddenHost);
+                return;
+            }
+            None => {
                 audit_verdict(
                     &shared,
                     &host,
@@ -336,17 +590,120 @@ fn handle_conn<S: ClientStream>(mut client: S, shared: Arc<Shared>) {
                     "deny",
                     "forbidden-address-range",
                 );
+                reject(&mut client, &Reject::ForbiddenRange);
+                return;
             }
-            reject(&mut client, &why);
-            return;
         }
-    };
-    audit_verdict(&shared, &host, port, "allow", "in-allowlist");
+    }
+
+    let upstream =
+        match dial_resolved(&host, &addrs, &shared.config, internal_ok) {
+            Ok(stream) => stream,
+            Err(why) => {
+                // Only policy refusals are verdicts; a failed resolution or
+                // dial is an upstream error, not a deny.
+                if matches!(why, Reject::ForbiddenRange) {
+                    audit_verdict(
+                        &shared,
+                        &host,
+                        port,
+                        "deny",
+                        "forbidden-address-range",
+                    );
+                }
+                reject(&mut client, &why);
+                return;
+            }
+        };
+    audit_verdict(&shared, &host, port, "allow", allow_reason);
 
     if client.write_all(REPLY_OK.as_bytes()).is_err() {
         return;
     }
     relay(client, upstream);
+}
+
+/// Verdict for a promptable host outside the allowlist, given its resolved
+/// `addrs`. `None` when no answer could ever be dialed (loopback,
+/// link-local, metadata, ...), so the user is never asked. Answers in
+/// private/CGNAT ranges are shown to the user, and an approval then opens
+/// those ranges for the host. An `Allow` or `Deny` holds for the session,
+/// so each host is answered at most once; `NoAnswer` is not remembered and
+/// the next connection asks again. Concurrent connections to a host being
+/// asked about wait for that one outcome.
+fn prompt_verdict(
+    shared: &Shared,
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+) -> Option<Decision> {
+    let prompt = shared.config.prompt.as_ref()?;
+    let mut internal: Vec<IpAddr> = Vec::new();
+    let mut offerable = false;
+    for ip in addrs.iter().map(SocketAddr::ip) {
+        if address_is_allowed(host, &ip, &shared.config) {
+            offerable = true;
+        } else if is_internal_class(&ip) {
+            offerable = true;
+            if !internal.contains(&ip) {
+                internal.push(ip);
+            }
+        }
+    }
+    if !offerable {
+        return None;
+    }
+
+    let key = normalize_host(host);
+    let lock = || shared.decisions.lock().unwrap_or_else(|e| e.into_inner());
+    let mut decisions = lock();
+    let mut waited = false;
+    loop {
+        match decisions.get(&key).copied() {
+            Some(Decision::Pending) => {
+                waited = true;
+                decisions = shared
+                    .decided
+                    .wait(decisions)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            Some(decided) => return Some(decided),
+            // The prompt this connection waited on went unanswered: it
+            // shares that outcome instead of asking again at once.
+            None if waited => return Some(Decision::NoAnswer),
+            None => break,
+        }
+    }
+    decisions.insert(key.clone(), Decision::Pending);
+    drop(decisions);
+
+    let decision = match prompt.ask(&key, port, &internal) {
+        PromptAnswer::Allow => Decision::Allow {
+            internal: !internal.is_empty(),
+        },
+        PromptAnswer::Deny => Decision::Deny,
+        PromptAnswer::NoAnswer => Decision::NoAnswer,
+    };
+    let mut decisions = lock();
+    if decision == Decision::NoAnswer {
+        decisions.remove(&key);
+    } else {
+        decisions.insert(key, decision);
+    }
+    drop(decisions);
+    shared.decided.notify_all();
+    Some(decision)
+}
+
+/// Only plain DNS names and IP literals reach the user: the host comes
+/// from the sandbox, and anything else (spaces, markup) could make the
+/// notification misleading.
+fn promptable_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))
 }
 
 /// Append a CONNECT verdict record when the launch audit log is on.
@@ -552,34 +909,75 @@ fn connect_upstream(
     port: u16,
     config: &ProxyConfig,
 ) -> Result<TcpStream, Reject> {
-    let addrs = match (host, port).to_socket_addrs() {
-        Ok(addrs) => addrs,
-        Err(_) => return Err(Reject::BadGateway),
-    };
-    let mut dialable = false;
+    dial_resolved(host, &resolve(host, port)?, config, false)
+}
+
+fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Reject> {
+    (host, port)
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .map_err(|_| Reject::BadGateway)
+}
+
+/// Dial the first answer of an already-resolved set that passes the SSRF
+/// guard. `internal_ok` is a session approval of an internal host through
+/// the prompt: it relaxes the same private/CGNAT classes as
+/// `allow_private_hosts`, nothing more.
+fn dial_resolved(
+    host: &str,
+    addrs: &[SocketAddr],
+    config: &ProxyConfig,
+    internal_ok: bool,
+) -> Result<TcpStream, Reject> {
+    let mut any_dialable = false;
     for addr in addrs {
-        if !config.danger_allow_private
-            && let Some(class) = denied_class(&addr.ip())
-        {
+        if !dialable(host, &addr.ip(), config, internal_ok) {
             // The caller records one deny verdict for the request; the
             // per-answer class detail stays internal to this filter.
-            let _ = class;
             continue;
         }
-        dialable = true;
+        any_dialable = true;
         if let Ok(stream) =
-            TcpStream::connect_timeout(&addr, config.connect_timeout)
+            TcpStream::connect_timeout(addr, config.connect_timeout)
         {
             return Ok(stream);
         }
     }
     // Every answer filtered out is a policy refusal; answers that
     // refused or timed out the dial are upstream failures.
-    Err(if dialable {
+    Err(if any_dialable {
         Reject::BadGateway
     } else {
         Reject::ForbiddenRange
     })
+}
+
+fn dialable(
+    host: &str,
+    ip: &IpAddr,
+    config: &ProxyConfig,
+    internal_ok: bool,
+) -> bool {
+    address_is_allowed(host, ip, config)
+        || (internal_ok && is_internal_class(ip))
+}
+
+/// Private and carrier-grade NAT ranges: the only classes a trusted grant
+/// (`allow_private_hosts` or an approved prompt) may open. Loopback,
+/// link-local, metadata, multicast, and unspecified never qualify.
+fn is_internal_class(ip: &IpAddr) -> bool {
+    matches!(
+        denied_class(ip),
+        Some("private address range" | "carrier-grade NAT address range")
+    )
+}
+
+fn address_is_allowed(host: &str, ip: &IpAddr, config: &ProxyConfig) -> bool {
+    if denied_class(ip).is_none() || config.danger_allow_private {
+        return true;
+    }
+    is_internal_class(ip)
+        && allowlist_matches(&config.allow_private_hosts, host)
 }
 
 /// Parse an absolute-form request line (`METHOD http://host[:port]/...
@@ -633,6 +1031,13 @@ fn parse_absolute_form(buf: &[u8]) -> Option<(String, u16)> {
 fn head_body_framing(head: &[u8]) -> (bool, Option<u64>) {
     let mut chunked = false;
     let mut content_length = None;
+    // read_request may include body bytes from the same socket read. They
+    // can be binary or look like headers, but cannot define HTTP framing.
+    let end = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(head.len());
+    let head = &head[..end];
     let Ok(text) = std::str::from_utf8(head) else {
         return (chunked, content_length);
     };
@@ -863,9 +1268,14 @@ pub(crate) fn default_socket_path() -> PathBuf {
 
 /// The forced proxy environment for a filtered-egress sandbox
 /// (post-`--clearenv`, so nothing else can precede it). `no_proxy` is
-/// emptied explicitly: an inherited exclusion would route around the
-/// proxy straight into the netns wall.
-pub(crate) fn env_vars(port: u16) -> Vec<(String, String)> {
+/// emptied explicitly unless loopback is isolated from the host or a
+/// `--forward-port` deliberately exposes it. An inherited exclusion must not
+/// route around the proxy on macOS, where the host network stack is shared.
+pub(crate) fn env_vars(
+    port: u16,
+    forward_ports: &[u16],
+    loopback_is_isolated: bool,
+) -> Vec<(String, String)> {
     let url = format!("http://127.0.0.1:{port}");
     let mut vars: Vec<(String, String)> = [
         "http_proxy",
@@ -878,10 +1288,19 @@ pub(crate) fn env_vars(port: u16) -> Vec<(String, String)> {
     .iter()
     .map(|key| ((*key).to_string(), url.clone()))
     .collect();
-    vars.push(("no_proxy".to_string(), String::new()));
-    vars.push(("NO_PROXY".to_string(), String::new()));
+    let no_proxy = if loopback_is_isolated || !forward_ports.is_empty() {
+        LOOPBACK_NO_PROXY.to_string()
+    } else {
+        String::new()
+    };
+    vars.push(("no_proxy".to_string(), no_proxy.clone()));
+    vars.push(("NO_PROXY".to_string(), no_proxy));
     vars
 }
+
+/// Loopback names exempted when the host cannot be reached through them, or
+/// when a named port is deliberately forwarded.
+const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
 
 /// Env var asking the bridge to print `ready` on stdout once bound.
 pub(crate) const BRIDGE_READY_ENV: &str = "AI_JAIL_BRIDGE_READY";
@@ -950,16 +1369,16 @@ pub(crate) fn forward_in_sandbox_path(port: u16) -> PathBuf {
     PathBuf::from(format!("/tmp/.ai-jail-forward.{port}.sock"))
 }
 
-/// Simultaneous relays one `--forward-port` serves; the same bound the
-/// egress proxy applies to its tunnels.
+/// Simultaneous relays one `--forward-port` or `--publish-port` serves;
+/// the same bound the egress proxy applies to its tunnels.
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_FORWARD_CONNECTIONS: usize = 256;
 
-/// Dial the host's loopback on `port`: IPv4 first, then IPv6. A service
-/// that binds `localhost` may listen on `::1` only (Node >= 17 dev
-/// servers do); the sandbox side always listens on 127.0.0.1.
+/// Dial loopback on `port`: IPv4 first, then IPv6. A service that binds
+/// `localhost` may listen on `::1` only (Node >= 17 dev servers do); the
+/// other end of a forward or publish always listens on 127.0.0.1.
 #[cfg(target_os = "linux")]
-fn connect_host_loopback(port: u16) -> io::Result<TcpStream> {
+fn connect_loopback(port: u16) -> io::Result<TcpStream> {
     TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .or_else(|_| TcpStream::connect((Ipv6Addr::LOCALHOST, port)))
 }
@@ -1018,7 +1437,7 @@ impl PortForward {
                 }
                 let active = Arc::clone(&active);
                 thread::spawn(move || {
-                    match connect_host_loopback(port) {
+                    match connect_loopback(port) {
                         Ok(upstream) => relay(client, upstream),
                         Err(e) if verbose => crate::output::verbose(&format!(
                             "forward {port}: host service unreachable: {e}"
@@ -1051,6 +1470,330 @@ impl Drop for PortForward {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.unix_path);
     }
+}
+
+/// Fixed path inside the sandbox where the host-side Unix socket of a
+/// `--publish-port` is bind-mounted (Linux). One per port, next to the
+/// forward sockets on the fresh /tmp tmpfs.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_in_sandbox_path(port: u16) -> PathBuf {
+    PathBuf::from(format!("/tmp/.ai-jail-publish.{port}.sock"))
+}
+
+/// Host-side end of a `--publish-port` (Linux), the mirror of
+/// [`PortForward`]: a TCP listener on the host's 127.0.0.1:<port> and a
+/// Unix listener the sandbox sees at [`publish_in_sandbox_path`]. The
+/// in-sandbox publish bridge connects to the Unix socket once, before
+/// the agent runs; every host connection is then handed to it as a file
+/// descriptor (SCM_RIGHTS) and relayed to the sandbox's own
+/// 127.0.0.1:<port>. The sandbox gains no outbound path: what it
+/// receives are streams a host client already opened to it.
+#[cfg(target_os = "linux")]
+pub(crate) struct PortPublish {
+    port: u16,
+    unix_path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl PortPublish {
+    /// Bind 127.0.0.1:<port> on the host (never 0.0.0.0; fails when the
+    /// port is taken) and the Unix listener (mode 0600) at a per-launch
+    /// nonce path, then hand connections over on a dedicated thread.
+    pub(crate) fn start(port: u16, verbose: bool) -> io::Result<PortPublish> {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "ai-jail-publish.{}.{}.{port}.sock",
+            std::process::id(),
+            nonce
+        ));
+        let _ = std::fs::remove_file(&path);
+        let unix = UnixListener::bind(&path)?;
+        std::fs::set_permissions(
+            &path,
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+        thread::spawn(move || hand_off_published(tcp, unix, port, verbose));
+        Ok(PortPublish {
+            port,
+            unix_path: path,
+        })
+    }
+
+    /// Host loopback port this publish listens on.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Host-side Unix socket path.
+    pub(crate) fn unix_path(&self) -> &Path {
+        &self.unix_path
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PortPublish {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.unix_path);
+    }
+}
+
+/// Supervisor loop of a `--publish-port`. The first Unix connection from
+/// our own uid is the bridge's: the landlock wrapper makes it before it
+/// execs the agent. The listener is closed right after, so nothing else
+/// in the sandbox can claim the stream later. Host connections that
+/// arrive before the bridge wait in the TCP backlog. When the bridge is
+/// gone the TCP listener closes and later host connections are refused.
+#[cfg(target_os = "linux")]
+fn hand_off_published(
+    tcp: TcpListener,
+    unix: UnixListener,
+    port: u16,
+    verbose: bool,
+) {
+    // The socket briefly had umask permissions before its chmod: a peer
+    // of another uid that slipped in is dropped, never made the bridge.
+    let bridge = loop {
+        let peer = accept_next("publish bridge listener", &mut || {
+            unix.accept().map(|(stream, _)| stream)
+        });
+        if peer_uid(&peer).is_ok_and(|uid| uid == nix::unistd::getuid()) {
+            break peer;
+        }
+    };
+    drop(unix);
+    loop {
+        let client = accept_next("publish listener", &mut || {
+            tcp.accept().map(|(stream, _)| stream)
+        });
+        // The supervisor's copy closes when `client` drops; the bridge
+        // holds its own. Only a dead bridge ends the publish; any other
+        // failure costs just this connection.
+        match send_fd(&bridge, &client) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                if verbose {
+                    crate::output::verbose(&format!(
+                        "publish {port}: the in-sandbox bridge is gone: {e}"
+                    ));
+                }
+                return;
+            }
+            Err(e) if verbose => crate::output::verbose(&format!(
+                "publish {port}: connection dropped: {e}"
+            )),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Uid of the process at the other end of `stream` (SO_PEERCRED).
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> io::Result<nix::unistd::Uid> {
+    use nix::libc;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`, a
+    // properly sized and aligned ucred.
+    unsafe {
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        ) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(nix::unistd::Uid::from_raw(cred.uid))
+    }
+}
+
+/// The in-sandbox end of a `--publish-port` (Linux): connect once to the
+/// supervisor's Unix socket mounted at `socket`, then relay every host
+/// connection it hands over to 127.0.0.1:<port> in here. Spawned and
+/// left unrestricted by the landlock wrapper, like [`run_bridge`]; it
+/// only ever dials the sandbox's own loopback.
+///
+/// Unlike the other bridges it holds sockets of the host's network
+/// namespace, which a TCP socket can be disconnected and reconnected
+/// from. So it makes itself non-dumpable first: the agent, its parent,
+/// has no CAP_SYS_PTRACE in the sandbox's user namespace, and cannot
+/// then ptrace it or open its /proc/<pid>/mem, even without Landlock.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_publish_bridge(
+    port: u16,
+    socket: &Path,
+) -> Result<(), String> {
+    // SAFETY: PR_SET_DUMPABLE takes plain integer arguments.
+    if unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0
+    {
+        return Err(format!(
+            "publish bridge cannot make itself non-dumpable: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let wait_ready = std::env::var_os(BRIDGE_READY_ENV).is_some();
+    if wait_ready {
+        test_bridge_delay();
+    }
+    let control = UnixStream::connect(socket).map_err(|e| {
+        format!("publish bridge cannot reach {}: {e}", socket.display())
+    })?;
+    if wait_ready {
+        let mut out = io::stdout();
+        out.write_all(b"ready\n")
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("bridge cannot report readiness: {e}"))?;
+    }
+    serve_published(&control, port);
+    Ok(())
+}
+
+/// Relay each descriptor received on `control` to 127.0.0.1:<port>,
+/// until the supervisor hangs up. Bounded like the forward path: at most
+/// [`MAX_FORWARD_CONNECTIONS`] relays at once, excess connections are
+/// closed.
+#[cfg(target_os = "linux")]
+fn serve_published(control: &UnixStream, port: u16) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let client = match recv_fd(control) {
+            Ok(Some(fd)) => TcpStream::from(fd),
+            Ok(None) => return,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::InvalidData
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_FORWARD_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            drop(client);
+            continue;
+        }
+        let active = Arc::clone(&active);
+        thread::spawn(move || {
+            if let Ok(upstream) = connect_loopback(port) {
+                relay(client, upstream);
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+/// Send one byte carrying `fd` as SCM_RIGHTS ancillary data. std has no
+/// stable API for it, and nix's would pull in its `socket` feature.
+#[cfg(target_os = "linux")]
+fn send_fd(stream: &UnixStream, fd: &impl AsRawFd) -> io::Result<()> {
+    use nix::libc;
+    let byte = [0_u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_ptr() as *mut libc::c_void,
+        iov_len: byte.len(),
+    };
+    // u64 storage keeps the cmsghdr aligned; 32 bytes hold one fd.
+    let mut control = [0_u64; 4];
+    let fd_len = std::mem::size_of::<RawFd>() as libc::c_uint;
+    loop {
+        // SAFETY: `msg` points at `iov` and `control`, both alive for
+        // the call; CMSG_SPACE(fd_len) fits in `control`, so the first
+        // header and its data are in bounds. sendmsg only reads them.
+        let sent = unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(fd_len) as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fd_len) as _;
+            std::ptr::write_unaligned(
+                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
+                fd.as_raw_fd(),
+            );
+            libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL)
+        };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Receive one byte and the descriptor [`send_fd`] attached to it.
+/// `Ok(None)` at end of stream; `InvalidData` for a byte that carried no
+/// descriptor. Extra descriptors in one message are closed.
+#[cfg(target_os = "linux")]
+fn recv_fd(stream: &UnixStream) -> io::Result<Option<OwnedFd>> {
+    use nix::libc;
+    let mut byte = [0_u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: byte.len(),
+    };
+    let mut control = [0_u64; 4];
+    let mut received = None;
+    // SAFETY: `msg` points at `iov` and `control`, both alive for the
+    // call. The kernel fills at most `msg_controllen` bytes and the CMSG_*
+    // walk stays within what it reports; each SCM_RIGHTS entry is a fresh
+    // descriptor this process now owns, so wrapping it in OwnedFd is sound.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of_val(&control) as _;
+        let read =
+            libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if read == 0 {
+            return Ok(None);
+        }
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+            {
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                let count = ((*cmsg).cmsg_len as usize
+                    - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(
+                        data.add(i),
+                    ));
+                    if received.is_none() {
+                        received = Some(fd);
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    received.map(Some).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "no descriptor attached")
+    })
 }
 
 #[cfg(test)]
@@ -1151,6 +1894,37 @@ mod tests {
             let ip: IpAddr = addr.parse().unwrap();
             assert_eq!(denied_class(&ip), Some(class), "{addr}");
         }
+    }
+
+    #[test]
+    fn private_host_grant_is_narrow_and_keeps_sensitive_ranges_denied() {
+        let mut config = ProxyConfig::new(entries(&["gitlab.example.com"]));
+        config.allow_private_hosts = entries(&["gitlab.example.com"]);
+
+        for addr in ["10.1.2.3", "192.168.1.4", "100.64.1.2", "fd00::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(address_is_allowed("gitlab.example.com", &ip, &config));
+            assert!(address_is_allowed("ci.gitlab.example.com", &ip, &config));
+            assert!(!address_is_allowed("other.example.com", &ip, &config));
+        }
+        for addr in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.169.254",
+            "169.254.1.2",
+            "224.0.0.1",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!address_is_allowed("gitlab.example.com", &ip, &config));
+        }
+        assert!(address_is_allowed(
+            "gitlab.example.com",
+            &"93.184.216.34".parse().unwrap(),
+            &config
+        ));
     }
 
     #[test]
@@ -1375,6 +2149,389 @@ mod tests {
         assert_eq!(read_reply_head(&stream), "HTTP/1.1 403 Forbidden\r\n\r\n");
     }
 
+    /// Fake host prompt: gives `answer`, counts calls, records the
+    /// internal addresses each call was shown, and holds each answer for
+    /// `delay` so concurrent connections overlap.
+    struct FakePrompt {
+        answer: PromptAnswer,
+        delay: Duration,
+        calls: AtomicUsize,
+        internal_seen: Mutex<Vec<Vec<IpAddr>>>,
+    }
+
+    impl FakePrompt {
+        fn new(answer: PromptAnswer, delay: Duration) -> Arc<FakePrompt> {
+            Arc::new(FakePrompt {
+                answer,
+                delay,
+                calls: AtomicUsize::new(0),
+                internal_seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl HostPrompt for FakePrompt {
+        fn ask(
+            &self,
+            _host: &str,
+            _port: u16,
+            internal: &[IpAddr],
+        ) -> PromptAnswer {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.internal_seen.lock().unwrap().push(internal.to_vec());
+            thread::sleep(self.delay);
+            self.answer
+        }
+    }
+
+    fn prompted_proxy(
+        answer: PromptAnswer,
+        delay: Duration,
+    ) -> (Proxy, Arc<FakePrompt>) {
+        let prompt = FakePrompt::new(answer, delay);
+        let mut config = test_config(&["example.com"]);
+        config.prompt = Some(Arc::clone(&prompt) as Arc<dyn HostPrompt>);
+        (Proxy::start(config, None).unwrap(), prompt)
+    }
+
+    #[test]
+    fn e2e_prompt_no_answer_denies_but_asks_again() {
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::NoAnswer, Duration::ZERO);
+        for _ in 0..2 {
+            let stream = connect_and_send(
+                proxy.port(),
+                &connect_request("203.0.113.5:443"),
+            );
+            assert_eq!(
+                read_reply_head(&stream),
+                "HTTP/1.1 403 Forbidden\r\n\r\n"
+            );
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn e2e_concurrent_connections_share_one_unanswered_prompt() {
+        // Connections waiting on a prompt that goes unanswered are denied
+        // with it rather than each re-asking at once.
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::NoAnswer, Duration::from_millis(300));
+        let port = proxy.port();
+        let clients: Vec<_> = (0..4)
+            .map(|_| {
+                thread::spawn(move || {
+                    let stream = connect_and_send(
+                        port,
+                        &connect_request("203.0.113.5:443"),
+                    );
+                    read_reply_head(&stream)
+                })
+            })
+            .collect();
+        for client in clients {
+            assert_eq!(
+                client.join().unwrap(),
+                "HTTP/1.1 403 Forbidden\r\n\r\n"
+            );
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Like [`prompted_proxy`] but with the real SSRF guard, so private
+    /// and loopback answers are classified as they are in production.
+    fn guarded_prompted_proxy(
+        answer: PromptAnswer,
+    ) -> (Proxy, Arc<FakePrompt>) {
+        let prompt = FakePrompt::new(answer, Duration::ZERO);
+        let mut config = ProxyConfig::new(Vec::new());
+        config.connect_timeout = Duration::from_millis(200);
+        config.prompt = Some(Arc::clone(&prompt) as Arc<dyn HostPrompt>);
+        (Proxy::start(config, None).unwrap(), prompt)
+    }
+
+    #[test]
+    fn e2e_prompt_shows_internal_addresses() {
+        let (proxy, prompt) = guarded_prompted_proxy(PromptAnswer::Deny);
+        let stream =
+            connect_and_send(proxy.port(), &connect_request("10.1.2.3:443"));
+        assert_eq!(read_reply_head(&stream), "HTTP/1.1 403 Forbidden\r\n\r\n");
+        let seen = prompt.internal_seen.lock().unwrap();
+        assert_eq!(*seen, vec![vec!["10.1.2.3".parse::<IpAddr>().unwrap()]]);
+    }
+
+    #[test]
+    fn e2e_prompt_shows_no_internal_address_for_public_hosts() {
+        let (proxy, prompt) = guarded_prompted_proxy(PromptAnswer::Deny);
+        let stream =
+            connect_and_send(proxy.port(), &connect_request("203.0.113.5:443"));
+        assert_eq!(read_reply_head(&stream), "HTTP/1.1 403 Forbidden\r\n\r\n");
+        let seen = prompt.internal_seen.lock().unwrap();
+        assert_eq!(*seen, vec![Vec::<IpAddr>::new()]);
+    }
+
+    #[test]
+    fn e2e_prompt_never_offers_loopback_or_metadata() {
+        let (proxy, prompt) = guarded_prompted_proxy(PromptAnswer::Allow);
+        for target in ["127.0.0.1:80", "169.254.169.254:80", "[::1]:80"] {
+            let stream =
+                connect_and_send(proxy.port(), &connect_request(target));
+            assert_eq!(
+                read_reply_head(&stream),
+                "HTTP/1.1 403 Forbidden address range\r\n\r\n",
+                "{target}"
+            );
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn e2e_prompt_unresolvable_host_is_not_asked() {
+        let (proxy, prompt) = guarded_prompted_proxy(PromptAnswer::Allow);
+        let stream = connect_and_send(
+            proxy.port(),
+            &connect_request("ai-jail-no-such-host.invalid:443"),
+        );
+        assert_eq!(
+            read_reply_head(&stream),
+            "HTTP/1.1 502 Bad Gateway\r\n\r\n"
+        );
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn approved_internal_host_dials_only_grantable_ranges() {
+        let config = ProxyConfig::new(Vec::new());
+        let private: IpAddr = "10.1.2.3".parse().unwrap();
+        let cgnat: IpAddr = "100.64.0.1".parse().unwrap();
+        let public: IpAddr = "203.0.113.5".parse().unwrap();
+        for ip in [private, cgnat, public] {
+            assert!(dialable("h.test", &ip, &config, true), "{ip}");
+        }
+        assert!(!dialable("h.test", &private, &config, false));
+        assert!(!dialable("h.test", &cgnat, &config, false));
+        assert!(dialable("h.test", &public, &config, false));
+        for never in
+            ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "0.0.0.0"]
+        {
+            let ip: IpAddr = never.parse().unwrap();
+            assert!(!dialable("h.test", &ip, &config, true), "{never}");
+        }
+    }
+
+    #[test]
+    fn e2e_prompt_allow_tunnels_and_is_remembered() {
+        let echo = echo_server();
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::Allow, Duration::ZERO);
+        let request = connect_request(&format!("127.0.0.1:{echo}"));
+        for _ in 0..2 {
+            let stream = connect_and_send(proxy.port(), &request);
+            assert_eq!(read_reply_head(&stream), REPLY_OK);
+            (&stream).write_all(b"ping").unwrap();
+            let mut buf = [0_u8; 4];
+            (&mut &stream).read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ping");
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn e2e_prompt_deny_is_403_and_never_asked_again() {
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::Deny, Duration::ZERO);
+        for _ in 0..2 {
+            let stream = connect_and_send(
+                proxy.port(),
+                &connect_request("203.0.113.5:443"),
+            );
+            assert_eq!(
+                read_reply_head(&stream),
+                "HTTP/1.1 403 Forbidden\r\n\r\n"
+            );
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn e2e_prompt_decision_is_per_host_case_insensitive() {
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::Deny, Duration::ZERO);
+        // Names that resolve offline: /etc/hosts maps localhost.
+        for host in ["LocalHost:443", "localhost:80", "203.0.113.5:443"] {
+            let stream = connect_and_send(proxy.port(), &connect_request(host));
+            read_reply_head(&stream);
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn e2e_concurrent_connections_share_one_prompt() {
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::Deny, Duration::from_millis(300));
+        let port = proxy.port();
+        let clients: Vec<_> = (0..4)
+            .map(|_| {
+                thread::spawn(move || {
+                    let stream = connect_and_send(
+                        port,
+                        &connect_request("203.0.113.5:443"),
+                    );
+                    read_reply_head(&stream)
+                })
+            })
+            .collect();
+        for client in clients {
+            assert_eq!(
+                client.join().unwrap(),
+                "HTTP/1.1 403 Forbidden\r\n\r\n"
+            );
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn e2e_prompt_skips_hosts_with_unexpected_characters() {
+        let (proxy, prompt) =
+            prompted_proxy(PromptAnswer::Allow, Duration::ZERO);
+        for host in ["<b>evil</b>:443", "a b.test:443", "x&y.test:443"] {
+            let stream = connect_and_send(proxy.port(), &connect_request(host));
+            read_reply_head(&stream);
+        }
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn e2e_prompt_is_not_asked_for_allowlisted_hosts() {
+        let echo = echo_server();
+        let prompt = FakePrompt::new(PromptAnswer::Deny, Duration::ZERO);
+        let mut config = test_config(&["127.0.0.1"]);
+        config.prompt = Some(Arc::clone(&prompt) as Arc<dyn HostPrompt>);
+        let proxy = Proxy::start(config, None).unwrap();
+        let stream = connect_and_send(
+            proxy.port(),
+            &connect_request(&format!("127.0.0.1:{echo}")),
+        );
+        assert_eq!(read_reply_head(&stream), REPLY_OK);
+        assert_eq!(prompt.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn notify_text_calls_out_internal_hosts_with_their_addresses() {
+        let (summary, body) = notify_text("claude", "example.com", 443, &[]);
+        assert_eq!(summary, "ai-jail: claude wants to reach a new host");
+        assert_eq!(body, "example.com:443");
+
+        let (summary, _) =
+            notify_text("<b>trusted agent</b>\nAllow", "example.com", 443, &[]);
+        assert_eq!(
+            summary,
+            "ai-jail: the sandboxed command wants to reach a new host"
+        );
+
+        let internal: Vec<IpAddr> =
+            vec!["10.0.0.5".parse().unwrap(), "fd00::5".parse().unwrap()];
+        let (summary, body) =
+            notify_text("claude", "gitlab.lan", 443, &internal);
+        assert!(summary.contains("INTERNAL"));
+        assert_eq!(body, "gitlab.lan:443\nInternal address: 10.0.0.5, fd00::5");
+    }
+
+    fn fake_notify_trapping_int(
+        tag: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-notify-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("notify-send");
+        let closed = root.join("closed");
+        let ready = root.join("ready");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntrap 'printf closed > \"{}\" ; exit 3' INT\nprintf ready > \"{}\"\nwhile :; do sleep 0.05; done\n",
+                closed.display(),
+                ready.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &script,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        (script, closed, ready)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unanswered_prompt_is_closed_with_sigint_not_killed() {
+        let (script, closed, _ready) = fake_notify_trapping_int("deadline");
+        let prompt = NotifySendPrompt {
+            program: script,
+            label: "claude".into(),
+            timeout: Duration::from_millis(300),
+        };
+        let started = Instant::now();
+        let answer = prompt.ask("example.test", 443, &[]);
+        assert_eq!(answer, PromptAnswer::NoAnswer);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // libnotify closes its notification on SIGINT; SIGKILL would not,
+        // so the trap firing is the assertion that matters.
+        assert!(closed.is_file(), "notify-send did not receive SIGINT");
+        let _ = std::fs::remove_dir_all(closed.parent().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_closes_notifications_still_waiting() {
+        use std::os::unix::fs::PermissionsExt;
+        let (script, closed, ready) = fake_notify_trapping_int("shutdown");
+        let mut child = Command::new(&script).spawn().unwrap();
+        // Wait for the trap to be installed: a SIGINT that arrives first
+        // kills the shell by default action and writes nothing.
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() && Instant::now() < ready_deadline {
+            thread::sleep(NOTIFY_POLL);
+        }
+        assert!(ready.is_file(), "fake notify-send did not start");
+        register_prompt(nix::unistd::Pid::from_raw(child.id() as i32));
+        close_pending_prompts();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(NOTIFY_POLL);
+        };
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::set_permissions(
+            &script,
+            std::fs::Permissions::from_mode(0o700),
+        );
+        assert!(exited, "pending notify-send was not interrupted on exit");
+        assert!(closed.is_file(), "notification was not closed on exit");
+        let _ = std::fs::remove_dir_all(closed.parent().unwrap());
+    }
+
+    #[test]
+    fn notify_reply_maps_actions_and_treats_the_rest_as_no_answer() {
+        assert_eq!(notify_reply("allow\n"), PromptAnswer::Allow);
+        assert_eq!(notify_reply("allow"), PromptAnswer::Allow);
+        assert_eq!(notify_reply("deny\n"), PromptAnswer::Deny);
+        // Dismissed or expired: notify-send prints nothing.
+        assert_eq!(notify_reply(""), PromptAnswer::NoAnswer);
+        assert_eq!(notify_reply("allowed\n"), PromptAnswer::NoAnswer);
+    }
+
     #[test]
     fn e2e_ssrf_range_is_403_even_when_allowlisted() {
         // No danger_allow_private here: the allowlist alone must never
@@ -1473,6 +2630,41 @@ mod tests {
     }
 
     #[test]
+    fn e2e_audit_records_prompt_verdicts() {
+        let echo = echo_server();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-proxy-prompt-audit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let log = crate::audit::AuditLog::open(&home).unwrap();
+
+        let mut config = test_config(&[]);
+        config.audit = Some(log);
+        config.prompt =
+            Some(FakePrompt::new(PromptAnswer::Allow, Duration::ZERO));
+        let proxy = Proxy::start(config, None).unwrap();
+        let allowed = connect_and_send(
+            proxy.port(),
+            &connect_request(&format!("127.0.0.1:{echo}")),
+        );
+        assert_eq!(read_reply_head(&allowed), REPLY_OK);
+        drop(allowed);
+        drop(proxy);
+
+        let content = std::fs::read_to_string(
+            home.join(".local/share/ai-jail/history.jsonl"),
+        )
+        .unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        assert_eq!(record["verdict"], "allow");
+        assert_eq!(record["reason"], "prompt-allow");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn e2e_slowloris_times_out_silently() {
         let mut config = test_config(&[]);
         config.read_timeout = Duration::from_millis(300);
@@ -1513,6 +2705,7 @@ mod tests {
         let proxy =
             Proxy::start(test_config(&["127.0.0.1"]), Some(&path)).unwrap();
         assert_eq!(proxy.unix_path(), Some(path.as_path()));
+        assert_eq!(proxy.tcp_port(), None);
         let mode =
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -1582,6 +2775,26 @@ mod tests {
         let (chunked, len) = head_body_framing(b"GET / HTTP/1.1\r\n\r\n");
         assert!(!chunked);
         assert_eq!(len, None);
+    }
+
+    #[test]
+    fn head_body_framing_ignores_bytes_after_the_header_terminator() {
+        for body in [
+            b"\xff\x00\xfe".as_slice(),
+            b"Transfer-Encoding: chunked\r\n".as_slice(),
+            b"Content-Length: 99999\r\n".as_slice(),
+        ] {
+            let mut request = format!(
+                "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(body);
+            assert_eq!(
+                head_body_framing(&request),
+                (false, Some(body.len() as u64))
+            );
+        }
     }
 
     #[test]
@@ -1817,6 +3030,49 @@ mod tests {
     }
 
     #[test]
+    fn http_termination_accepts_header_like_text_in_the_body() {
+        let fixture = tls_fixture();
+        let binding = crate::secret::SecretBinding::new(
+            "X_KEY",
+            "synthetic",
+            "127.0.0.1",
+        );
+        let placeholder = binding.placeholder.clone();
+        let mut config = test_config(&["127.0.0.1"]);
+        config.secrets = vec![binding];
+        config.danger_extra_roots = vec![fixture_root()];
+        let shared = Shared::new(config);
+        let body = "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n";
+        // Supply the read-ahead bytes explicitly so the regression does not
+        // depend on whether TCP delivers headers and body in the same read.
+        let request = format!(
+            "POST http://127.0.0.1:{fixture}/upload HTTP/1.1\r\n\
+             Host: 127.0.0.1:{fixture}\r\n\
+             x-test-key: {placeholder}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let handler = thread::spawn(move || {
+            handle_http_termination(
+                server,
+                ("127.0.0.1".into(), fixture),
+                request,
+                &shared,
+            );
+        });
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        handler.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("key=synthetic"), "{response}");
+    }
+
+    #[test]
     fn e2e_bridge_pumps_between_loopback_and_unix_socket() {
         // The phase-3 data path, without the sandbox: bridge on
         // loopback <-> proxy's Unix socket <-> allowlisted fixture.
@@ -1825,6 +3081,7 @@ mod tests {
             .join(format!("ai-jail-bridge-test-{}.sock", std::process::id()));
         let proxy =
             Proxy::start(test_config(&["127.0.0.1"]), Some(&path)).unwrap();
+        assert_eq!(proxy.tcp_port(), None);
 
         let bridge_listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1868,5 +3125,82 @@ mod tests {
 
         drop(bridge);
         drop(proxy);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn free_loopback_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_hands_host_connections_to_the_bridge() {
+        // The jailed service: greets and hangs up.
+        let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let service_port = service.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut conn in service.incoming().map_while(Result::ok) {
+                let _ = conn.write_all(b"hello");
+            }
+        });
+        let host_port = free_loopback_port();
+        let publish = PortPublish::start(host_port, false).unwrap();
+        let control = UnixStream::connect(publish.unix_path()).unwrap();
+        thread::spawn(move || serve_published(&control, service_port));
+
+        for _ in 0..3 {
+            let mut client =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, host_port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply, "hello");
+        }
+        // Only the bridge's own connection was ever accepted.
+        assert!(UnixStream::connect(publish.unix_path()).is_err());
+        let path = publish.unix_path().to_path_buf();
+        drop(publish);
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_refuses_host_connections_once_the_bridge_is_gone() {
+        let host_port = free_loopback_port();
+        let publish = PortPublish::start(host_port, false).unwrap();
+        drop(UnixStream::connect(publish.unix_path()).unwrap());
+        let refused = (0..100).any(|_| {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, host_port)).is_err() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        assert!(refused, "host port still accepting without a bridge");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_refuses_a_taken_host_port() {
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        assert!(PortPublish::start(port, false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recv_fd_rejects_a_byte_without_descriptor() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        sender.write_all(b"x").unwrap();
+        let error = recv_fd(&receiver).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        drop(sender);
+        assert!(recv_fd(&receiver).unwrap().is_none());
     }
 }

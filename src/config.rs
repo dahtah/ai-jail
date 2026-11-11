@@ -143,8 +143,12 @@ fn transform_map_specs(
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
+    /// Explicit harness identities supplied by a trusted wrapper. Runtime
+    /// only: profiles store approvals, never wrapper invocation metadata.
+    #[serde(default, skip)]
+    pub runtime_harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -214,12 +218,50 @@ pub struct Config {
     /// disable it, never enable it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kvm: Option<bool>,
+    /// Trusted capability: in filtered egress mode, ask through a desktop
+    /// notification (`notify-send`) before refusing a host outside the
+    /// allowlist. Each answer holds for the session only. Opt-in (Linux
+    /// only); the untrusted project `.ai-jail` may only disable it, never
+    /// enable it. `--lockdown` disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_hosts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<bool>,
     /// Permit macOS Seatbelt's broad host IPC compatibility rules. This is
     /// intentionally opt-in because those rules weaken process isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_host_ipc: Option<bool>,
+    /// Let Chromium register and look up its own Mach rendezvous service
+    /// on macOS. Opt-in, but far narrower than `macos_host_ipc`: only the
+    /// `*.MachPortRendezvousServer.<pid>` names are reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_chromium: Option<bool>,
+    /// Let Apple's TLS trust evaluation reach `trustd` on macOS, so Go and
+    /// Security.framework clients (e.g. `gh`) can verify certificates.
+    /// Opt-in, but far narrower than `macos_host_ipc`: only the
+    /// `com.apple.trustd.agent` lookup is granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_trustd: Option<bool>,
+    /// Allow the sandboxed process to open PTY slave nodes it allocates at
+    /// runtime (`/dev/ttysNNN`) on macOS. Needed by tools that spawn their
+    /// own pseudo-terminals -- `expect`, `script`, terminal multiplexers,
+    /// and `xcodebuild` driving an iOS Simulator. Opt-in: the grant covers
+    /// every `/dev/ttys*`, including the user's other terminals, so it is
+    /// off by default and dropped under `--lockdown` (issue #209).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_pty: Option<bool>,
+    /// Allow the sandboxed process to bind and listen on loopback while
+    /// egress stays filtered (`--allow-host`) on macOS. Needed by tools
+    /// that start a local server on `127.0.0.1` without dropping egress
+    /// filtering the way `--network` would. Opt-in, dropped under
+    /// `--lockdown` (issue #213).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_loopback_listen: Option<bool>,
+    /// Allow a macOS sandbox to connect to any service bound on the host's
+    /// loopback interface. This is broader than `forward_ports`, so it is an
+    /// explicit trusted capability, off by default and removed by lockdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_loopback_connect: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x11: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,12 +316,24 @@ pub struct Config {
     /// this list, never grow it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_hosts: Vec<String>,
+    /// Hosts whose explicit trusted grant may resolve to RFC1918/ULA or
+    /// carrier-grade NAT addresses. Loopback, link-local, multicast,
+    /// unspecified, and cloud-metadata addresses remain denied. This is a
+    /// trusted capability: an untrusted project may not add entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_private_hosts: Vec<String>,
     /// Host loopback ports exposed on the sandbox's own loopback (Linux).
     /// Each is relayed through a Unix socket, so the private netns stays
     /// in place and only the named port crosses it. Trusted capability:
     /// the untrusted project `.ai-jail` may only shrink this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_ports: Vec<u16>,
+    /// Sandbox loopback ports exposed on the host's 127.0.0.1 (Linux),
+    /// the reverse of `forward_ports`: a jailed service becomes reachable
+    /// from every process on the host's loopback. Trusted capability:
+    /// the untrusted project `.ai-jail` may only shrink this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish_ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_dir: Option<PathBuf>,
     /// Trusted capability: mount the invoked agent's own state
@@ -340,12 +394,36 @@ pub struct Config {
     pub audit_log: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct GlobalConfig {
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GlobalConfig {
     #[serde(flatten)]
-    base: Config,
+    pub(crate) base: Config,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    commands: BTreeMap<String, Config>,
+    pub(crate) commands: BTreeMap<String, Config>,
+    /// How a project is identified for saved policy. Global-only: it is
+    /// trusted and never read from a project `.ai-jail`.
+    #[serde(default, skip_serializing_if = "ProjectStrategy::is_basename")]
+    pub(crate) project_strategy: ProjectStrategy,
+}
+
+/// How the global config identifies a project.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ProjectStrategy {
+    /// Key by the launch directory's full canonical path: its sanitized
+    /// basename plus a hash of the path (default).
+    #[default]
+    Basename,
+    /// Key by the main repository root, shared by linked worktrees.
+    RepoRoot,
+}
+
+impl ProjectStrategy {
+    pub(crate) fn is_basename(&self) -> bool {
+        matches!(self, Self::Basename)
+    }
 }
 
 /// Effective network posture of a launch (docs/connect-proxy-plan.md).
@@ -360,6 +438,21 @@ pub enum NetworkMode {
 }
 
 impl Config {
+    pub(crate) fn effective_harnesses(&self) -> Vec<&str> {
+        if self.runtime_harnesses.is_empty() {
+            crate::command::effective_name(&self.command)
+                .into_iter()
+                .collect()
+        } else {
+            self.runtime_harnesses.iter().map(String::as_str).collect()
+        }
+    }
+
+    pub(crate) fn has_harness(&self, name: &str) -> bool {
+        self.effective_harnesses()
+            .into_iter()
+            .any(|harness| harness == name)
+    }
     pub fn gpu_enabled(&self) -> bool {
         self.no_gpu == Some(false)
     }
@@ -396,6 +489,9 @@ impl Config {
     pub fn kvm_enabled(&self) -> bool {
         self.kvm == Some(true)
     }
+    pub fn prompt_hosts_enabled(&self) -> bool {
+        self.prompt_hosts == Some(true)
+    }
     pub fn x11_enabled(&self) -> bool {
         self.x11 == Some(true)
     }
@@ -410,6 +506,21 @@ impl Config {
     }
     pub fn macos_host_ipc_enabled(&self) -> bool {
         self.macos_host_ipc == Some(true)
+    }
+    pub fn macos_chromium_enabled(&self) -> bool {
+        self.macos_chromium == Some(true)
+    }
+    pub fn macos_trustd_enabled(&self) -> bool {
+        self.macos_trustd == Some(true)
+    }
+    pub fn allow_pty_enabled(&self) -> bool {
+        self.allow_pty == Some(true)
+    }
+    pub fn allow_loopback_listen_enabled(&self) -> bool {
+        self.allow_loopback_listen == Some(true)
+    }
+    pub fn allow_loopback_connect_enabled(&self) -> bool {
+        self.allow_loopback_connect == Some(true) && !self.lockdown_enabled()
     }
     pub fn mise_enabled(&self) -> bool {
         self.no_mise != Some(true)
@@ -483,23 +594,36 @@ impl Config {
     pub fn allow_hosts(&self) -> &[String] {
         &self.allow_hosts
     }
+    pub fn allow_private_hosts(&self) -> &[String] {
+        &self.allow_private_hosts
+    }
+    pub fn host_is_allowlisted(&self, host: &str) -> bool {
+        crate::proxy::allowlist_matches(&self.allow_hosts, host)
+            || crate::proxy::allowlist_matches(&self.allow_private_hosts, host)
+    }
+    pub fn has_filtered_hosts(&self) -> bool {
+        !self.allow_hosts.is_empty() || !self.allow_private_hosts.is_empty()
+    }
     pub fn forward_ports(&self) -> &[u16] {
         &self.forward_ports
     }
+    pub fn publish_ports(&self) -> &[u16] {
+        &self.publish_ports
+    }
     /// Effective network posture: `network = true` wins as unrestricted,
-    /// a non-empty `allow_hosts` selects filtered egress through the
+    /// a non-empty filtered host list selects filtered egress through the
     /// CONNECT proxy, otherwise networking stays off. The
-    /// Full-plus-allow_hosts contradiction is a launch error, checked in
+    /// Full-plus-filtered-hosts contradiction is a launch error, checked in
     /// main (`validate_network_flags`).
     pub fn network_mode(&self) -> NetworkMode {
         if self.network_enabled() {
             NetworkMode::Full
-        } else if !self.allow_hosts.is_empty() {
-            // `--no-network` (network == Some(false)) with allow_hosts is NOT
+        } else if self.has_filtered_hosts() {
+            // `--no-network` (network == Some(false)) with filtered hosts is NOT
             // a contradiction: it composes to filtered egress, and the
             // landlock wrapper itself re-execs with `--no-network` +
             // `--allow-host` to express exactly this (see bwrap.rs). Strict
-            // offline is `--no-network` with no allow_hosts.
+            // offline is `--no-network` with no filtered hosts.
             NetworkMode::Filtered
         } else {
             NetworkMode::Off
@@ -863,7 +987,9 @@ pub fn parse_toml(contents: &str) -> Result<Config, String> {
     toml::from_str(contents).map_err(|e| e.to_string())
 }
 
-fn parse_global_toml(contents: &str) -> Result<GlobalConfig, String> {
+pub(crate) fn parse_global_toml(
+    contents: &str,
+) -> Result<GlobalConfig, String> {
     toml::from_str(contents).map_err(|e| e.to_string())
 }
 
@@ -956,11 +1082,72 @@ fn load_toml_with_policy<T: Default>(
     }
     let path = path.as_path();
     match std::fs::read_to_string(path) {
-        Ok(contents) => parse(&contents)
-            .map_err(|e| format!("Failed to parse {}: {e}", path.display())),
+        Ok(contents) => parse(&contents).map_err(|e| {
+            format!(
+                "Failed to parse {}: {}",
+                path.display(),
+                redact_env_assignments(&e)
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(format!("Failed to read {}: {e}", path.display())),
     }
+}
+
+/// Variable names carried by `env_pass` entries, without their values.
+///
+/// Diagnostics (`status`, `--dry-run`) show names only: an entry is how a
+/// secret enters the sandbox, so its value must not reach terminal
+/// scrollback or CI logs.
+pub(crate) fn env_pass_names(entries: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| {
+            parse_env_entry(entry)
+                .map(|(name, _)| name.to_string())
+                .unwrap_or_else(|_| entry.clone())
+        })
+        .collect()
+}
+
+/// Mask the value half of every `NAME=VALUE` token in `text`.
+///
+/// Used for diagnostics that quote user configuration: an `env_pass`
+/// entry carries a secret by design, so a parse error must never echo it
+/// into terminal scrollback or CI logs. Variable names stay, because they
+/// are what the user needs to find the line.
+pub(crate) fn redact_env_assignments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(eq) = rest.find('=') {
+        let (before, after) = rest.split_at(eq);
+        let name_start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let name = &before[name_start..];
+        let value_and_rest = &after[1..];
+        let value_len = value_and_rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ',' | ']' | '}' | '|')
+            })
+            .unwrap_or(value_and_rest.len());
+        let is_assignment = !name.is_empty()
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        out.push_str(&before[..name_start]);
+        if is_assignment && value_len > 0 {
+            out.push_str(name);
+            out.push_str("=<redacted>");
+        } else {
+            out.push_str(&before[name_start..]);
+            out.push('=');
+        }
+        rest = &value_and_rest[value_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn load_from_path(path: &Path) -> Result<Config, String> {
@@ -975,6 +1162,18 @@ fn load_global_from_path(path: &Path) -> Result<GlobalConfig, String> {
     )
 }
 
+/// Read `project_strategy` from the legacy `$HOME/.ai-jail`, defaulting
+/// to `Basename` when the file does not exist.
+pub(crate) fn load_legacy_global_project_strategy()
+-> Result<ProjectStrategy, String> {
+    match global_config_path() {
+        Some(path) if path.exists() => {
+            Ok(load_global_from_path(&path)?.project_strategy)
+        }
+        _ => Ok(ProjectStrategy::Basename),
+    }
+}
+
 /// Load project-level config from `.ai-jail` in the current dir.
 pub fn load() -> Result<Config, String> {
     load_from_path(&config_path())
@@ -984,51 +1183,80 @@ pub fn load() -> Result<Config, String> {
 /// `[commands.<name>]` table when present. Only a CLI command can select a
 /// command table; otherwise the global base command is used. Project config is
 /// untrusted and may select what runs, but cannot activate global policy.
-pub fn load_global_for_command(
+#[derive(Debug)]
+pub(crate) struct GlobalCommandSelection {
+    pub config: Config,
+    pub ignored_command_tables: Vec<String>,
+}
+
+pub(crate) fn load_global_for_command_report(
     cli: &CliArgs,
     project: &Config,
-) -> Result<Config, String> {
+) -> Result<GlobalCommandSelection, String> {
     match global_config_path() {
-        Some(p) => load_global_for_command_from_path(&p, cli, project),
-        None => Ok(Config::default()),
+        Some(path) => {
+            let global = load_global_from_path(&path)?;
+            Ok(global_config_for_command_report(global, cli, project))
+        }
+        None => Ok(GlobalCommandSelection {
+            config: Config::default(),
+            ignored_command_tables: Vec::new(),
+        }),
     }
 }
 
-fn load_global_for_command_from_path(
-    path: &Path,
-    cli: &CliArgs,
-    project: &Config,
-) -> Result<Config, String> {
-    let global = load_global_from_path(path)?;
-    Ok(global_config_for_command(global, cli, project))
-}
-
-fn global_config_for_command(
+pub(crate) fn global_config_for_command(
     global: GlobalConfig,
     cli: &CliArgs,
     _project: &Config,
 ) -> Config {
+    global_config_for_command_report(global, cli, _project).config
+}
+
+pub(crate) fn global_config_for_command_report(
+    global: GlobalConfig,
+    cli: &CliArgs,
+    _project: &Config,
+) -> GlobalCommandSelection {
     let selected_command = if !cli.command.is_empty() {
         cli.command.clone()
     } else {
         global.base.command.clone()
     };
 
-    let GlobalConfig { mut base, commands } = global;
-    if let Some(name) = selected_command.first()
-        && let Some(command_config) = commands.get(name)
-    {
-        base = merge_trusted(base, command_config.clone());
+    let GlobalConfig {
+        mut base, commands, ..
+    } = global;
+    let mut ignored_command_tables = Vec::new();
+    let mut apply = |name: &str, base: &mut Config| {
+        let Some(command_config) = commands.get(name) else {
+            return;
+        };
+        if !cli.command.is_empty()
+            && !command_config.command.is_empty()
+            && command_config.command != cli.command
+        {
+            ignored_command_tables.push(output::escape_control_bytes(name));
+        }
+        *base = merge_trusted(base.clone(), command_config.clone());
+    };
+    if let Some(name) = selected_command.first() {
+        apply(name, &mut base);
     }
     // `ai-memory run` is both a wrapper invocation and a harness launch.
     // Preserve an existing [commands.ai-memory] layer, then let the selected
     // harness add/override its own global preferences.
     if let Some(harness) = command::managed_harness(&selected_command)
-        && let Some(command_config) = commands.get(harness.name)
+        && selected_command
+            .first()
+            .is_none_or(|name| name != harness.name)
     {
-        base = merge_trusted(base, command_config.clone());
+        apply(harness.name, &mut base);
     }
-    base
+    GlobalCommandSelection {
+        config: base,
+        ignored_command_tables,
+    }
 }
 
 /// Merge two trusted configuration layers, such as global base and a global
@@ -1077,8 +1305,14 @@ fn merge_trusted(global: Config, local: Config) -> Config {
     take!(gcloud);
     take!(docker_config);
     take!(kvm);
+    take!(prompt_hosts);
     take!(network);
     take!(macos_host_ipc);
+    take!(macos_chromium);
+    take!(macos_trustd);
+    take!(allow_pty);
+    take!(allow_loopback_listen);
+    take!(allow_loopback_connect);
     take!(x11);
     take!(host_shm);
     take!(terminal_passthrough);
@@ -1101,7 +1335,7 @@ fn merge_trusted(global: Config, local: Config) -> Config {
     take!(update_check);
     take!(audit_log);
     c.env_pass.extend(local.env_pass);
-    dedup_strings(&mut c.env_pass);
+    dedup_env_pass(&mut c.env_pass);
     c.env_from_file.extend(local.env_from_file);
     dedup_paths(&mut c.env_from_file);
     c.secret_hosts.extend(local.secret_hosts);
@@ -1111,9 +1345,14 @@ fn merge_trusted(global: Config, local: Config) -> Config {
     // Trusted layers union the filtered-egress allowlist.
     c.allow_hosts.extend(local.allow_hosts);
     dedup_strings(&mut c.allow_hosts);
+    c.allow_private_hosts.extend(local.allow_private_hosts);
+    dedup_strings(&mut c.allow_private_hosts);
     c.forward_ports.extend(local.forward_ports);
     c.forward_ports.sort_unstable();
     c.forward_ports.dedup();
+    c.publish_ports.extend(local.publish_ports);
+    c.publish_ports.sort_unstable();
+    c.publish_ports.dedup();
     take!(claude_dir);
     // Status bar + resize redraw key stay from global — local should
     // not override user-level preferences.
@@ -1428,9 +1667,21 @@ pub fn merge_with_global_report(
     monotonic!(docker_config, |config: &Config| config
         .docker_config_enabled());
     monotonic!(kvm, |config: &Config| config.kvm_enabled());
+    monotonic!(prompt_hosts, |config: &Config| config
+        .prompt_hosts_enabled());
     monotonic!(network, |config: &Config| config.network_enabled());
     monotonic!(macos_host_ipc, |config: &Config| config
         .macos_host_ipc_enabled());
+    monotonic!(macos_chromium, |config: &Config| config
+        .macos_chromium_enabled());
+    monotonic!(macos_trustd, |config: &Config| config
+        .macos_trustd_enabled());
+    monotonic!(allow_pty, |config: &Config| config.allow_pty_enabled());
+    monotonic!(allow_loopback_listen, |config: &Config| config
+        .allow_loopback_listen_enabled());
+    monotonic!(allow_loopback_connect, |config: &Config| config
+        .allow_loopback_connect
+        == Some(true));
     monotonic!(x11, |config: &Config| config.x11_enabled());
     monotonic!(host_shm, |config: &Config| config.host_shm_enabled());
     monotonic!(terminal_passthrough, |config: &Config| {
@@ -1514,6 +1765,17 @@ pub fn merge_with_global_report(
             dropped_hosts.join(", ")
         ));
     }
+    let dropped_private_hosts: Vec<_> = local
+        .allow_private_hosts
+        .into_iter()
+        .filter(|host| !c.allow_private_hosts.contains(host))
+        .collect();
+    if !dropped_private_hosts.is_empty() {
+        warnings.push(format!(
+            "project .ai-jail allow_private_hosts ignored: {}",
+            dropped_private_hosts.join(", ")
+        ));
+    }
     // Port forwarding is shrink-only from an untrusted project, like
     // allow_hosts: a project cannot open a path to a host service.
     let dropped_forwards: Vec<_> = local
@@ -1525,6 +1787,23 @@ pub fn merge_with_global_report(
         warnings.push(format!(
             "project .ai-jail forward_ports ignored: {}",
             dropped_forwards
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // Publishing is shrink-only too: a project cannot expose a jailed
+    // service on the host's loopback.
+    let dropped_publishes: Vec<_> = local
+        .publish_ports
+        .into_iter()
+        .filter(|port| !c.publish_ports.contains(port))
+        .collect();
+    if !dropped_publishes.is_empty() {
+        warnings.push(format!(
+            "project .ai-jail publish_ports ignored: {}",
+            dropped_publishes
                 .iter()
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
@@ -1547,6 +1826,7 @@ pub fn merge_with_global(global: Config, local: Config) -> Config {
 /// Save project-level config to `.ai-jail` in the current dir.
 /// User-level fields (status bar + resize redraw key) are excluded —
 /// they belong in the global `$HOME/.ai-jail`.
+#[allow(dead_code)]
 pub fn save(config: &Config) {
     save_project(config, true);
 }
@@ -1562,6 +1842,7 @@ pub fn save(config: &Config) {
 /// so a capability passed once on the CLI is not saved into a file that
 /// then ignores it, with a warning, on every later run. A project listed
 /// in the global `trust_project_config` is saved as is.
+#[allow(dead_code)]
 pub fn save_auto(config: &Config, project_trusted: bool, project_dir: &Path) {
     if project_trusted {
         save_project(config, false);
@@ -1574,10 +1855,35 @@ pub fn save_auto(config: &Config, project_trusted: bool, project_dir: &Path) {
 /// layer of [`merge_with_global_report`] over a default baseline. Using the
 /// merge itself keeps auto-save and loading from drifting apart when a
 /// capability is added.
+pub(crate) fn monotonic_project_constraints(
+    config: &Config,
+    project_dir: &Path,
+) -> Config {
+    let mut projected = merge_with_global_report(
+        Config::default(),
+        config.clone(),
+        project_dir,
+    )
+    .0;
+    // Command selection is execution policy rather than a restriction. It is
+    // deliberately not imported from repository-controlled legacy files.
+    projected.command.clear();
+    projected.no_save_config = None;
+    projected.no_hide_config = None;
+    projected.no_status_bar = None;
+    projected.status_bar_style = None;
+    projected.resize_redraw_key = None;
+    projected.update_check = None;
+    projected.audit_log = None;
+    projected
+}
+
+#[allow(dead_code)]
 fn untrusted_project_view(config: &Config, project_dir: &Path) -> Config {
     merge_with_global_report(Config::default(), config.clone(), project_dir).0
 }
 
+#[allow(dead_code)]
 fn save_project(config: &Config, write_when_empty: bool) {
     let mut local = config.clone();
     // Strip user-level fields from project config
@@ -1600,6 +1906,7 @@ fn save_project(config: &Config, write_when_empty: bool) {
 
 /// Whether a config serializes to no settings at all — only defaults, which
 /// are skipped on write, leaving a file of nothing but the header comment.
+#[allow(dead_code)]
 fn config_body_is_empty(config: &Config) -> bool {
     toml::to_string_pretty(config)
         .map(|body| body.trim().is_empty())
@@ -1608,6 +1915,7 @@ fn config_body_is_empty(config: &Config) -> bool {
 
 /// Persist user-level preferences (status bar) to `$HOME/.ai-jail`.
 /// Loads the existing global config first so other fields are kept.
+#[allow(dead_code)]
 pub fn save_global(config: &Config) -> Result<(), String> {
     if config.no_status_bar.is_none() && config.status_bar_style.is_none() {
         return Ok(());
@@ -1618,6 +1926,7 @@ pub fn save_global(config: &Config) -> Result<(), String> {
     save_global_to_path(&path, config)
 }
 
+#[allow(dead_code)]
 fn save_global_to_path(path: &Path, config: &Config) -> Result<(), String> {
     let mut global = load_global_from_path(path)?;
     if config.no_status_bar.is_some() {
@@ -1632,11 +1941,13 @@ fn save_global_to_path(path: &Path, config: &Config) -> Result<(), String> {
 
 /// Comment block written at the top of every saved `.ai-jail` file
 /// (project and global).
+#[allow(dead_code)]
 const CONFIG_FILE_HEADER: &str = "# ai-jail sandbox configuration\n\
                   # https://github.com/akitaonrails/ai-jail\n\
                   # Edit freely. Regenerate with: \
                   ai-jail --clean --init\n\n";
 
+#[allow(dead_code)]
 fn save_global_doc_to_path(path: &Path, global: &GlobalConfig) {
     let header = CONFIG_FILE_HEADER;
     // A trusted symlink is followed for writes too, so a stow-managed
@@ -1685,6 +1996,7 @@ fn save_global_doc_to_path(path: &Path, global: &GlobalConfig) {
     }
 }
 
+#[allow(dead_code)]
 fn save_to_path(path: &Path, config: &Config) {
     let header = CONFIG_FILE_HEADER;
     if let Err(e) = ensure_regular_target_or_absent(path) {
@@ -1713,6 +2025,7 @@ fn save_to_path(path: &Path, config: &Config) {
     }
 }
 
+#[allow(dead_code)]
 fn collapse_tilde_config(config: &mut Config) {
     transform_map_specs(&mut config.rw_maps, |path| collapse_tilde(&path));
     transform_map_specs(&mut config.ro_maps, |path| collapse_tilde(&path));
@@ -1726,10 +2039,12 @@ fn collapse_tilde_config(config: &mut Config) {
     }
 }
 
+#[allow(dead_code)]
 fn ensure_regular_target_or_absent(path: &Path) -> Result<(), String> {
     crate::fsutil::ensure_regular_file_or_absent(path)
 }
 
+#[allow(dead_code)]
 fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     crate::fsutil::write_atomic(path, contents, false, "ai-jail")
 }
@@ -1742,6 +2057,16 @@ fn dedup_paths(paths: &mut Vec<PathBuf>) {
 fn dedup_strings(strings: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     strings.retain(|s| seen.insert(s.clone()));
+}
+
+fn dedup_env_pass(entries: &mut Vec<String>) {
+    // Environment overrides are ordered: keep the last occurrence, so
+    // MODE=a, MODE=b, MODE=a still ends with MODE=a. Deduplicate complete
+    // entries, not names: a missing bare host variable must not erase an
+    // earlier literal value when apply_env_pass skips it.
+    entries.reverse();
+    dedup_strings(entries);
+    entries.reverse();
 }
 
 /// Expand a leading `~` or `~/` in a path using `$HOME`.
@@ -1851,6 +2176,7 @@ pub fn absolutize_user_paths(config: &mut Config, cwd: &Path) {
 /// `~/...` notation across runs and stays portable across machines.
 /// Returns the path unchanged if `$HOME` is unset or the path is not
 /// a `$HOME` descendant.
+#[allow(dead_code)]
 pub fn collapse_tilde(path: &Path) -> PathBuf {
     let Ok(home) = std::env::var("HOME") else {
         return path.to_path_buf();
@@ -1874,6 +2200,7 @@ pub fn collapse_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[allow(dead_code)]
 fn collapse_tilde_vec(paths: &mut [PathBuf]) {
     for p in paths.iter_mut() {
         *p = collapse_tilde(p);
@@ -1955,8 +2282,14 @@ pub fn merge(cli: &CliArgs, existing: Config) -> Config {
     direct!(gcloud);
     direct!(docker_config);
     direct!(kvm);
+    direct!(prompt_hosts);
     direct!(network);
     direct!(macos_host_ipc);
+    direct!(macos_chromium);
+    direct!(macos_trustd);
+    direct!(allow_pty);
+    direct!(allow_loopback_listen);
+    direct!(allow_loopback_connect);
     direct!(x11);
     direct!(host_shm);
     direct!(terminal_passthrough);
@@ -1991,13 +2324,24 @@ pub fn merge(cli: &CliArgs, existing: Config) -> Config {
     dedup_strings(&mut config.allow_hosts);
 
     config
+        .allow_private_hosts
+        .extend(cli.allow_private_hosts.iter().cloned());
+    dedup_strings(&mut config.allow_private_hosts);
+
+    config
         .forward_ports
         .extend(cli.forward_ports.iter().copied());
     config.forward_ports.sort_unstable();
     config.forward_ports.dedup();
 
+    config
+        .publish_ports
+        .extend(cli.publish_ports.iter().copied());
+    config.publish_ports.sort_unstable();
+    config.publish_ports.dedup();
+
     config.env_pass.extend(cli.env.iter().cloned());
-    dedup_strings(&mut config.env_pass);
+    dedup_env_pass(&mut config.env_pass);
 
     config
         .env_from_file
@@ -2066,12 +2410,13 @@ pub fn project_config_for_init(
 }
 
 /// Fields a project file must not carry even when the CLI set them.
-/// `forward_ports` is trusted-only -- written into the untrusted project
-/// file it could never take effect and would only warn on every launch --
-/// and the ports it names (an editor's IDE socket, a dev server) usually
-/// change from one launch to the next.
+/// These fields are trusted-only. Written into the untrusted project file,
+/// they could never take effect and would only warn on every launch. Forwarded
+/// and published ports also tend to change from one launch to the next.
 fn drop_launch_only_fields(to_save: &mut Config) {
     to_save.forward_ports.clear();
+    to_save.publish_ports.clear();
+    to_save.allow_private_hosts.clear();
 }
 
 pub fn project_config_for_auto_save(
@@ -2094,8 +2439,11 @@ pub fn project_config_for_auto_save(
     to_save
 }
 
-pub fn display_status(config: &Config) {
-    let path = config_path();
+pub fn display_status(config: &Config, stored_path: Option<&Path>) {
+    let Some(path) = stored_path.map(Path::to_path_buf) else {
+        output::info("No contributing project policy.");
+        return;
+    };
     if !path.exists() {
         output::info("No .ai-jail config file found in current directory.");
         return;
@@ -2124,13 +2472,24 @@ pub fn display_status(config: &Config) {
     print_opt_in_enabled("  Docker config", config.docker_config);
     print_opt_in_enabled("  KVM", config.kvm);
     print_network_mode(config);
+    print_opt_in_enabled("  Host prompt", config.prompt_hosts);
     print_opt_in_enabled("  macOS host IPC", config.macos_host_ipc);
+    print_opt_in_enabled("  macOS Chromium", config.macos_chromium);
+    print_opt_in_enabled("  macOS trustd", config.macos_trustd);
+    print_opt_in_enabled("  Allow PTY", config.allow_pty);
+    print_opt_in_enabled("  Loopback listen", config.allow_loopback_listen);
+    print_opt_in_enabled(
+        "  Loopback connect (OPEN)",
+        config.allow_loopback_connect,
+    );
     print_opt_in_enabled("  X11", config.x11);
     print_opt_in_enabled("  Host shared memory", config.host_shm);
     print_opt_in_enabled("  Terminal passthrough", config.terminal_passthrough);
     print_default_on_enabled("  Agent state", config.agent_state);
     print_opt_in_enabled("  Full env inherit", config.inherit_env);
-    print_string_list("  Env passthrough", &config.env_pass);
+    // Names only: an env_pass entry is how a secret enters the sandbox, so
+    // `status` must never print its value.
+    print_string_list("  Env passthrough", &env_pass_names(&config.env_pass));
     print_path_list("  Env from file", &config.env_from_file);
     print_opt_in_enabled("  Update check", config.update_check);
     print_opt_in_enabled("  Audit log", config.audit_log);
@@ -2290,13 +2649,17 @@ fn print_network_mode(config: &Config) {
     let v = match config.network_mode() {
         NetworkMode::Full => "enabled".to_string(),
         NetworkMode::Filtered => {
-            format!("filtered ({} hosts)", config.allow_hosts.len())
+            format!(
+                "filtered ({} hosts)",
+                config.allow_hosts.len() + config.allow_private_hosts.len()
+            )
         }
         NetworkMode::Off => "disabled".to_string(),
     };
     output::status_header("  Network", &v);
     if config.network_mode() == NetworkMode::Filtered {
         print_string_list("  Allow hosts", &config.allow_hosts);
+        print_string_list("  Allow private hosts", &config.allow_private_hosts);
     }
     if !config.forward_ports.is_empty() {
         let joined = config
@@ -2307,17 +2670,56 @@ fn print_network_mode(config: &Config) {
             .join(", ");
         output::status_header("  Forward ports", &joined);
     }
+    if !config.publish_ports.is_empty() {
+        let joined = config
+            .publish_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        output::status_header("  Publish ports", &joined);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redaction_masks_env_values_but_keeps_names() {
+        let text = "Failed to parse /x/config.toml: TOML parse error at line 1\n1 | env_pass = [\"API_TOKEN=s3cr3t-value\"]\n  |  ^\n";
+        let redacted = super::redact_env_assignments(text);
+        assert!(redacted.contains("API_TOKEN=<redacted>"), "{redacted}");
+        assert!(!redacted.contains("s3cr3t-value"), "{redacted}");
+        assert!(redacted.contains("Failed to parse /x/config.toml"));
+        // A bare token that is not an assignment is left alone.
+        assert_eq!(
+            super::redact_env_assignments("a = 1 and b=2"),
+            "a = 1 and b=<redacted>"
+        );
+    }
+
+    #[test]
+    fn env_pass_names_hide_values_and_survive_malformed_entries() {
+        let names = super::env_pass_names(&[
+            "API_TOKEN=s3cr3t".into(),
+            "PLAIN".into(),
+            "=broken".into(),
+        ]);
+        assert_eq!(names, vec!["API_TOKEN", "PLAIN", "=broken"]);
+        assert!(!names.iter().any(|name| name.contains("s3cr3t")));
+    }
+
     use super::*;
     use crate::cli::CliArgs;
     use crate::test_utils::{ENV_LOCK, EnvVarGuard};
 
-    // Tests that call set_current_dir must hold this lock to avoid
-    // racing each other (cwd is process-global).
-    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Tests that call set_current_dir take the crate-wide ENV_LOCK: the
+    // working directory is process-global, so no other env-mutating or
+    // child-spawning test may interleave with the window.
+    fn cwd_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn serialize_config(config: &Config) -> Result<String, String> {
         toml::to_string_pretty(config).map_err(|e| e.to_string())
@@ -2434,6 +2836,214 @@ mod tests {
         assert_eq!(cfg.lockdown, None);
         assert_eq!(cfg.macos_host_ipc, None);
         assert!(!cfg.macos_host_ipc_enabled());
+        assert_eq!(cfg.macos_chromium, None);
+        assert!(!cfg.macos_chromium_enabled());
+        assert_eq!(cfg.macos_trustd, None);
+        assert!(!cfg.macos_trustd_enabled());
+        assert_eq!(cfg.allow_pty, None);
+        assert!(!cfg.allow_pty_enabled());
+        assert_eq!(cfg.allow_loopback_listen, None);
+        assert!(!cfg.allow_loopback_listen_enabled());
+    }
+
+    #[test]
+    fn macos_trustd_is_opt_in_and_project_cannot_enable_it() {
+        let project = Config {
+            macos_trustd: Some(true),
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(!merged.macos_trustd_enabled());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("macos_trustd"))
+        );
+
+        // A trusted layer may enable it, and the project may still
+        // tighten it back off.
+        let global = Config {
+            macos_trustd: Some(true),
+            ..Config::default()
+        };
+        let project = Config {
+            macos_trustd: Some(false),
+            ..Config::default()
+        };
+        let (merged, warnings) =
+            merge_with_global_report(global, project, Path::new("/project"));
+        assert!(!merged.macos_trustd_enabled());
+        assert!(warnings.is_empty());
+
+        let enabled = Config {
+            macos_trustd: Some(true),
+            ..Config::default()
+        };
+        assert!(
+            serialize_config(&enabled)
+                .unwrap()
+                .contains("macos_trustd = true")
+        );
+    }
+
+    #[test]
+    fn allow_pty_is_opt_in_and_project_cannot_enable_it() {
+        let project = Config {
+            allow_pty: Some(true),
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(!merged.allow_pty_enabled());
+        assert!(warnings.iter().any(|warning| warning.contains("allow_pty")));
+
+        // A trusted layer may enable it, and the project may still tighten
+        // it back off.
+        let global = Config {
+            allow_pty: Some(true),
+            ..Config::default()
+        };
+        let project = Config {
+            allow_pty: Some(false),
+            ..Config::default()
+        };
+        let (merged, warnings) =
+            merge_with_global_report(global, project, Path::new("/project"));
+        assert!(!merged.allow_pty_enabled());
+        assert!(warnings.is_empty());
+
+        let enabled = Config {
+            allow_pty: Some(true),
+            ..Config::default()
+        };
+        assert!(
+            serialize_config(&enabled)
+                .unwrap()
+                .contains("allow_pty = true")
+        );
+    }
+
+    #[test]
+    fn allow_loopback_listen_is_opt_in_and_project_cannot_enable_it() {
+        let project = Config {
+            allow_loopback_listen: Some(true),
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(!merged.allow_loopback_listen_enabled());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("allow_loopback_listen"))
+        );
+
+        let global = Config {
+            allow_loopback_listen: Some(true),
+            ..Config::default()
+        };
+        let project = Config {
+            allow_loopback_listen: Some(false),
+            ..Config::default()
+        };
+        let (merged, warnings) =
+            merge_with_global_report(global, project, Path::new("/project"));
+        assert!(!merged.allow_loopback_listen_enabled());
+        assert!(warnings.is_empty());
+
+        let enabled = Config {
+            allow_loopback_listen: Some(true),
+            ..Config::default()
+        };
+        assert!(
+            serialize_config(&enabled)
+                .unwrap()
+                .contains("allow_loopback_listen = true")
+        );
+    }
+
+    #[test]
+    fn allow_loopback_connect_is_trusted_only_and_lockdown_disables_it() {
+        let project = Config {
+            allow_loopback_connect: Some(true),
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(!merged.allow_loopback_connect_enabled());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| { warning.contains("allow_loopback_connect") })
+        );
+
+        let enabled = Config {
+            allow_loopback_connect: Some(true),
+            ..Config::default()
+        };
+        assert!(enabled.allow_loopback_connect_enabled());
+        assert!(
+            serialize_config(&enabled)
+                .unwrap()
+                .contains("allow_loopback_connect = true")
+        );
+        let locked = Config {
+            allow_loopback_connect: Some(true),
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        assert!(!locked.allow_loopback_connect_enabled());
+    }
+
+    #[test]
+    fn previous_config_without_loopback_connect_keeps_it_disabled() {
+        let parsed =
+            parse_toml("command = ['claude']\nallow_loopback_listen = true\n")
+                .unwrap();
+        assert_eq!(parsed.allow_loopback_connect, None);
+        assert!(!parsed.allow_loopback_connect_enabled());
+    }
+
+    #[test]
+    fn macos_chromium_is_opt_in_and_project_cannot_enable_it() {
+        let project = Config {
+            macos_chromium: Some(true),
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(!merged.macos_chromium_enabled());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("macos_chromium"))
+        );
+
+        let enabled = Config {
+            macos_chromium: Some(true),
+            ..Config::default()
+        };
+        assert!(
+            serialize_config(&enabled)
+                .unwrap()
+                .contains("macos_chromium = true")
+        );
     }
 
     #[test]
@@ -2633,6 +3243,56 @@ mod tests {
     }
 
     #[test]
+    fn prompt_hosts_is_opt_in_and_project_cannot_enable_it() {
+        assert!(!Config::default().prompt_hosts_enabled());
+        let project = Config {
+            prompt_hosts: Some(true),
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(!merged.prompt_hosts_enabled());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("prompt_hosts"))
+        );
+
+        let enabled = Config {
+            prompt_hosts: Some(true),
+            ..Config::default()
+        };
+        assert!(enabled.prompt_hosts_enabled());
+        assert!(
+            serialize_config(&enabled)
+                .unwrap()
+                .contains("prompt_hosts = true")
+        );
+
+        // A project may still turn off a globally enabled prompt.
+        let project = Config {
+            prompt_hosts: Some(false),
+            ..Config::default()
+        };
+        let (merged, _) =
+            merge_with_global_report(enabled, project, Path::new("/project"));
+        assert!(!merged.prompt_hosts_enabled());
+    }
+
+    #[test]
+    fn merge_prompt_hosts_flag_overrides() {
+        let cli = CliArgs {
+            prompt_hosts: Some(true),
+            ..CliArgs::default()
+        };
+        let merged = merge(&cli, Config::default());
+        assert!(merged.prompt_hosts_enabled());
+    }
+
+    #[test]
     fn merge_kvm_flag_overrides() {
         let cli = CliArgs {
             kvm: Some(true),
@@ -2742,7 +3402,7 @@ lockdown = false
         assert_eq!(merged.update_check, Some(false));
         assert_eq!(
             merged.env_pass,
-            vec!["ANTHROPIC_API_KEY".to_string(), "CUSTOM=value".to_string()]
+            vec!["CUSTOM=value".to_string(), "ANTHROPIC_API_KEY".to_string()]
         );
     }
 
@@ -2838,6 +3498,7 @@ env_pass = ["ANTHROPIC_API_KEY"]
     #[test]
     fn save_does_not_persist_env_pass() {
         let config = Config {
+            runtime_harnesses: Vec::new(),
             command: vec!["claude".into()],
             env_pass: vec!["ANTHROPIC_API_KEY=sk-secret".into()],
             trust_project_config: vec![],
@@ -2932,6 +3593,91 @@ env_pass = ["ANTHROPIC_API_KEY"]
             &sample_host_env(),
         );
         assert!(!env.iter().any(|(name, _)| name == "NOT_SET_ANYWHERE"));
+    }
+
+    #[test]
+    fn merge_cli_env_restores_an_earlier_value() {
+        for entries in [
+            vec!["MODE=first", "MODE=second", "MODE=first"],
+            vec!["MODE", "MODE=second", "MODE"],
+        ] {
+            let cli = CliArgs {
+                env: entries.iter().map(|entry| (*entry).into()).collect(),
+                ..CliArgs::default()
+            };
+            let merged = merge(&cli, Config::default());
+            let env = filtered_child_env(
+                &merged.env_pass,
+                &[("MODE".into(), "first".into())],
+            );
+            assert_eq!(
+                env,
+                vec![("MODE".into(), "first".into())],
+                "{entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_env_pass_config_keeps_last_value_after_merge() {
+        // Existing string-list format: repeat an earlier value after an
+        // override. Loading and merging must preserve the documented order.
+        let existing = parse_toml(
+            r#"
+command = ["sh"]
+env_pass = ["MODE=first", "MODE=second", "MODE=first"]
+"#,
+        )
+        .unwrap();
+        let merged = merge(&CliArgs::default(), existing);
+        assert_eq!(
+            filtered_child_env(&merged.env_pass, &[]),
+            vec![("MODE".into(), "first".into())]
+        );
+    }
+
+    #[test]
+    fn command_env_and_cli_can_restore_a_global_value() {
+        let global = parse_global_toml(
+            r#"
+env_pass = ["MODE=first", "MODE=second"]
+
+[commands.sh]
+env_pass = ["MODE=first"]
+"#,
+        )
+        .unwrap();
+        let mut cli = CliArgs {
+            command: vec!["sh".into()],
+            ..CliArgs::default()
+        };
+        let selected =
+            global_config_for_command(global, &cli, &Config::default());
+        assert_eq!(
+            filtered_child_env(&selected.env_pass, &[]),
+            vec![("MODE".into(), "first".into())]
+        );
+
+        // The CLI can in turn restore the base table's other value.
+        cli.env = vec!["MODE=second".into()];
+        let merged = merge(&cli, selected);
+        assert_eq!(
+            filtered_child_env(&merged.env_pass, &[]),
+            vec![("MODE".into(), "second".into())]
+        );
+    }
+
+    #[test]
+    fn merge_env_keeps_literal_when_later_host_variable_is_absent() {
+        let cli = CliArgs {
+            env: vec!["MODE=literal".into(), "MODE".into()],
+            ..CliArgs::default()
+        };
+        let merged = merge(&cli, Config::default());
+        assert_eq!(
+            filtered_child_env(&merged.env_pass, &[]),
+            vec![("MODE".into(), "literal".into())]
+        );
     }
 
     #[test]
@@ -3550,6 +4296,21 @@ audio = true
     }
 
     #[test]
+    fn regression_v2_13_1_config_without_prompt_hosts() {
+        // Configs written before prompt_hosts existed must still parse,
+        // with the interactive host prompt left off.
+        let toml = r#"
+command = ["claude"]
+allow_hosts = ["github.com"]
+kvm = true
+"#;
+        let cfg = parse_toml(toml).unwrap();
+        assert_eq!(cfg.prompt_hosts, None);
+        assert!(!cfg.prompt_hosts_enabled());
+        assert!(cfg.kvm_enabled());
+    }
+
+    #[test]
     fn parse_config_with_overlay_maps() {
         let toml = r#"
 command = ["claude"]
@@ -3626,6 +4387,7 @@ no_gpu = true
     #[test]
     fn roundtrip_serialize_deserialize() {
         let config = Config {
+            runtime_harnesses: Vec::new(),
             command: vec!["claude".into()],
             rw_maps: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
             ro_maps: vec![PathBuf::from("/opt/data")],
@@ -3646,8 +4408,14 @@ no_gpu = true
             gcloud: None,
             docker_config: None,
             kvm: Some(true),
+            prompt_hosts: Some(true),
             network: None,
             macos_host_ipc: None,
+            macos_chromium: None,
+            macos_trustd: None,
+            allow_pty: None,
+            allow_loopback_listen: None,
+            allow_loopback_connect: Some(true),
             x11: Some(true),
             host_shm: Some(true),
             terminal_passthrough: Some(true),
@@ -3670,7 +4438,9 @@ no_gpu = true
             systemd_user: Some(true),
             allow_tcp_ports: vec![32000, 8080],
             allow_hosts: vec!["api.anthropic.com".into()],
+            allow_private_hosts: vec!["git.internal.example".into()],
             forward_ports: vec![49374],
+            publish_ports: vec![4096],
             claude_dir: None,
             agent_state: Some(true),
             inherit_env: None,
@@ -3700,6 +4470,7 @@ no_gpu = true
         );
         assert_eq!(deserialized.no_gpu, config.no_gpu);
         assert_eq!(deserialized.kvm, config.kvm);
+        assert_eq!(deserialized.prompt_hosts, config.prompt_hosts);
         assert_eq!(deserialized.no_docker, config.no_docker);
         assert_eq!(deserialized.tailscale, config.tailscale);
         assert_eq!(deserialized.no_display, config.no_display);
@@ -3716,7 +4487,12 @@ no_gpu = true
         assert_eq!(deserialized.systemd_user, config.systemd_user);
         assert_eq!(deserialized.allow_tcp_ports, config.allow_tcp_ports);
         assert_eq!(deserialized.allow_hosts, config.allow_hosts);
+        assert_eq!(
+            deserialized.allow_private_hosts,
+            config.allow_private_hosts
+        );
         assert_eq!(deserialized.forward_ports, config.forward_ports);
+        assert_eq!(deserialized.publish_ports, config.publish_ports);
         assert_eq!(deserialized.claude_dir, config.claude_dir);
         assert_eq!(deserialized.agent_state, config.agent_state);
         assert_eq!(deserialized.inherit_env, config.inherit_env);
@@ -3983,6 +4759,11 @@ tailscale = true
             no_display: None,
             network: None,
             macos_host_ipc: None,
+            macos_chromium: None,
+            macos_trustd: None,
+            allow_pty: None,
+            allow_loopback_listen: None,
+            allow_loopback_connect: None,
             no_worktree: Some(true),
             no_mise: Some(true),
             no_save_config: Some(true),
@@ -4461,6 +5242,122 @@ tailscale = false
     }
 
     #[test]
+    fn positional_command_reports_each_different_applied_table_command() {
+        let global = parse_global_toml(
+            r#"
+[commands.ai-memory]
+command = ["ignored-wrapper", "secret"]
+no_docker = true
+
+[commands.codex]
+command = ["ignored-harness", "secret"]
+tailscale = true
+"#,
+        )
+        .unwrap();
+        let cli = CliArgs {
+            command: vec!["ai-memory".into(), "run".into(), "codex".into()],
+            ..CliArgs::default()
+        };
+        let selected =
+            global_config_for_command_report(global, &cli, &Config::default());
+        assert_eq!(selected.ignored_command_tables, ["ai-memory", "codex"]);
+        assert_eq!(selected.config.command, vec!["ignored-harness", "secret"]);
+    }
+
+    #[test]
+    fn command_warning_report_omits_fallback_preference_and_redundancy() {
+        let global = parse_global_toml(
+            r#"
+[commands.claude]
+command = ["claude", "--safe"]
+
+[commands.codex]
+no_gpu = true
+"#,
+        )
+        .unwrap();
+        let cli = CliArgs {
+            command: vec!["claude".into(), "--safe".into()],
+            ..CliArgs::default()
+        };
+        let selected =
+            global_config_for_command_report(global, &cli, &Config::default());
+        assert!(selected.ignored_command_tables.is_empty());
+
+        let global = parse_global_toml(
+            "command = ['claude']\n[commands.claude]\ncommand = ['fallback']",
+        )
+        .unwrap();
+        let selected = global_config_for_command_report(
+            global,
+            &CliArgs::default(),
+            &Config::default(),
+        );
+        assert!(selected.ignored_command_tables.is_empty());
+    }
+
+    #[test]
+    fn global_project_strategy_parses_repo_root() {
+        let g =
+            parse_global_toml("project_strategy = \"repo-root\"\n").unwrap();
+        assert_eq!(g.project_strategy, ProjectStrategy::RepoRoot);
+    }
+
+    #[test]
+    fn global_without_project_strategy_defaults_to_basename() {
+        let g = parse_global_toml("network = true\n").unwrap();
+        assert_eq!(g.project_strategy, ProjectStrategy::Basename);
+        assert_eq!(g.base.network, Some(true));
+    }
+
+    #[test]
+    fn unknown_project_strategy_is_a_parse_error() {
+        assert!(
+            parse_global_toml("project_strategy = \"repo_root\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn basename_strategy_is_not_serialized() {
+        let text = toml::to_string(&GlobalConfig::default()).unwrap();
+        assert!(!text.contains("project_strategy"), "{text}");
+    }
+
+    #[test]
+    fn project_level_project_strategy_is_ignored() {
+        let cfg = parse_toml("project_strategy = \"repo-root\"\n").unwrap();
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn command_warning_report_escapes_hostile_table_name() {
+        let hostile = "claude\u{1b}]0;owned\u{7}";
+        let global = GlobalConfig {
+            commands: [(
+                hostile.to_string(),
+                Config {
+                    command: vec!["ignored".into()],
+                    ..Config::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..GlobalConfig::default()
+        };
+        let cli = CliArgs {
+            command: vec![hostile.to_string()],
+            ..CliArgs::default()
+        };
+        let selected =
+            global_config_for_command_report(global, &cli, &Config::default());
+        assert_eq!(selected.ignored_command_tables.len(), 1);
+        assert!(!selected.ignored_command_tables[0].contains('\u{1b}'));
+        assert!(!selected.ignored_command_tables[0].contains('\u{7}'));
+        assert_eq!(selected.ignored_command_tables[0], "claude?]0;owned?");
+    }
+
+    #[test]
     fn ai_memory_non_run_subcommand_does_not_apply_harness_scope() {
         let global = parse_global_toml(
             r#"
@@ -4704,6 +5601,21 @@ allow_hosts = ["api.anthropic.com", "github.com"]
     }
 
     #[test]
+    fn parse_config_with_allow_private_hosts() {
+        let cfg = parse_toml(
+            r#"allow_private_hosts = ["git.internal.example", "registry.internal.example"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.allow_private_hosts,
+            vec![
+                "git.internal.example".to_string(),
+                "registry.internal.example".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn regression_v1_22_0_config_without_allow_hosts() {
         // Configs written before allow_hosts existed must still parse,
         // defaulting to an empty list (network mode unchanged).
@@ -4725,6 +5637,7 @@ allow_tcp_ports = []
 "#;
         let cfg = parse_toml(toml).unwrap();
         assert!(cfg.allow_hosts.is_empty());
+        assert!(cfg.allow_private_hosts.is_empty());
         assert_eq!(cfg.network_mode(), NetworkMode::Off);
     }
 
@@ -4734,6 +5647,14 @@ allow_tcp_ports = []
         assert_eq!(
             Config {
                 allow_hosts: vec!["api.anthropic.com".into()],
+                ..Config::default()
+            }
+            .network_mode(),
+            NetworkMode::Filtered
+        );
+        assert_eq!(
+            Config {
+                allow_private_hosts: vec!["git.internal.example".into()],
                 ..Config::default()
             }
             .network_mode(),
@@ -4800,6 +5721,57 @@ allow_tcp_ports = []
     }
 
     #[test]
+    fn merge_allow_private_hosts_from_trusted_layers() {
+        let existing = Config {
+            allow_private_hosts: vec!["git.internal.example".into()],
+            ..Config::default()
+        };
+        let cli = CliArgs {
+            allow_private_hosts: vec![
+                "registry.internal.example".into(),
+                "git.internal.example".into(),
+            ],
+            ..CliArgs::default()
+        };
+        let merged = merge(&cli, existing);
+        assert_eq!(
+            merged.allow_private_hosts,
+            vec![
+                "git.internal.example".to_string(),
+                "registry.internal.example".to_string()
+            ]
+        );
+
+        let trusted = merge_with_global(
+            merged,
+            Config {
+                allow_private_hosts: vec!["ci.internal.example".into()],
+                ..Config::default()
+            },
+        );
+        assert_eq!(trusted.allow_private_hosts.len(), 3);
+        assert!(trusted.host_is_allowlisted("build.ci.internal.example"));
+    }
+
+    #[test]
+    fn project_allow_private_hosts_cannot_grant_access() {
+        let project = Config {
+            allow_private_hosts: vec!["git.internal.example".into()],
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(merged.allow_private_hosts.is_empty());
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("allow_private_hosts")
+                && warning.contains("git.internal.example")
+        }));
+    }
+
+    #[test]
     fn merge_allow_hosts_trusted_union() {
         let global = Config {
             allow_hosts: vec!["api.anthropic.com".into()],
@@ -4857,6 +5829,72 @@ allow_tcp_ports = []
     }
 
     #[test]
+    fn regression_v2_11_2_config_without_macos_chromium() {
+        // Configs written before macos_chromium existed must still parse,
+        // with the Chromium rendezvous rules left off.
+        let toml = r#"
+command = ["claude"]
+network = true
+macos_host_ipc = false
+rw_maps = []
+ro_maps = []
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert!(!config.macos_chromium_enabled());
+        assert!(!toml::to_string(&config).unwrap().contains("macos_chromium"));
+    }
+
+    #[test]
+    fn regression_v2_14_0_config_without_macos_trustd() {
+        // Configs written before macos_trustd existed must still parse,
+        // with the trustd Mach lookup left off.
+        let toml = r#"
+command = ["claude"]
+network = true
+macos_host_ipc = false
+macos_chromium = false
+rw_maps = []
+ro_maps = []
+
+[commands.claude]
+macos_host_ipc = false
+"#;
+        let config: GlobalConfig = toml::from_str(toml).unwrap();
+        assert!(!config.base.macos_trustd_enabled());
+        assert!(!config.commands["claude"].macos_trustd_enabled());
+        assert!(
+            !toml::to_string(&config.base)
+                .unwrap()
+                .contains("macos_trustd")
+        );
+    }
+
+    #[test]
+    fn regression_v2_14_0_config_without_allow_pty_or_loopback_listen() {
+        // Configs written before allow_pty / allow_loopback_listen existed
+        // must still parse, with both grants left off and nothing new
+        // serialized back.
+        let toml = r#"
+command = ["claude"]
+network = true
+macos_host_ipc = false
+rw_maps = []
+ro_maps = []
+
+[commands.claude]
+macos_host_ipc = false
+"#;
+        let config: GlobalConfig = toml::from_str(toml).unwrap();
+        assert!(!config.base.allow_pty_enabled());
+        assert!(!config.base.allow_loopback_listen_enabled());
+        assert!(!config.commands["claude"].allow_pty_enabled());
+        assert!(!config.commands["claude"].allow_loopback_listen_enabled());
+        let serialized = toml::to_string(&config.base).unwrap();
+        assert!(!serialized.contains("allow_pty"));
+        assert!(!serialized.contains("allow_loopback_listen"));
+    }
+
+    #[test]
     fn regression_v2_2_0_config_without_forward_ports() {
         // Configs written before forward_ports existed must still parse,
         // with no port forwarded.
@@ -4870,6 +5908,128 @@ ro_maps = []
         assert!(config.forward_ports().is_empty());
         // And an empty list is never written back.
         assert!(!toml::to_string(&config).unwrap().contains("forward_ports"));
+    }
+
+    #[test]
+    fn regression_v2_12_0_config_without_publish_ports() {
+        // Configs written before publish_ports existed must still parse,
+        // with no port published.
+        let toml = r#"
+command = ["claude"]
+allow_hosts = ["api.anthropic.com"]
+forward_ports = [49374]
+rw_maps = []
+ro_maps = []
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert!(config.publish_ports().is_empty());
+        assert_eq!(config.forward_ports(), &[49374]);
+        // And an empty list is never written back.
+        assert!(!toml::to_string(&config).unwrap().contains("publish_ports"));
+    }
+
+    #[test]
+    fn project_publish_ports_cannot_extend_baseline() {
+        let baseline = Config {
+            publish_ports: vec![4096],
+            ..Config::default()
+        };
+        let project = Config {
+            publish_ports: vec![4096, 3000],
+            ..Config::default()
+        };
+        let (merged, warnings) =
+            merge_with_global_report(baseline, project, Path::new("/project"));
+        assert_eq!(merged.publish_ports, vec![4096]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("publish_ports") && w.contains("3000"))
+        );
+    }
+
+    #[test]
+    fn project_publish_ports_alone_grant_nothing() {
+        let project = Config {
+            publish_ports: vec![4096],
+            ..Config::default()
+        };
+        let (merged, warnings) = merge_with_global_report(
+            Config::default(),
+            project,
+            Path::new("/project"),
+        );
+        assert!(merged.publish_ports.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("publish_ports")));
+    }
+
+    #[test]
+    fn publish_ports_are_never_saved_into_the_project() {
+        let cli = CliArgs {
+            publish_ports: vec![4096],
+            ..CliArgs::default()
+        };
+        let project = Config {
+            publish_ports: vec![3000],
+            ..Config::default()
+        };
+        let auto = project_config_for_auto_save(
+            &cli,
+            project.clone(),
+            Path::new("/project"),
+        );
+        assert!(auto.publish_ports.is_empty());
+        let init =
+            project_config_for_init(&cli, project, Path::new("/project"));
+        assert!(init.publish_ports.is_empty());
+    }
+
+    #[test]
+    fn trusted_layers_and_cli_union_publish_ports() {
+        let global = Config {
+            publish_ports: vec![4096, 3000],
+            ..Config::default()
+        };
+        let trusted = merge_with_global(
+            global,
+            Config {
+                publish_ports: vec![3000, 8080],
+                ..Config::default()
+            },
+        );
+        assert_eq!(trusted.publish_ports, vec![3000, 4096, 8080]);
+        let cli = CliArgs {
+            publish_ports: vec![5173, 8080],
+            ..CliArgs::default()
+        };
+        assert_eq!(
+            merge(&cli, trusted).publish_ports,
+            vec![3000, 4096, 5173, 8080]
+        );
+    }
+
+    #[test]
+    fn command_table_publish_ports_apply_only_to_that_command() {
+        let toml = r#"
+publish_ports = [3000]
+
+[commands.openchamber]
+publish_ports = [4096]
+"#;
+        let for_command = |name: &str| {
+            let cli = CliArgs {
+                command: vec![name.into()],
+                ..CliArgs::default()
+            };
+            global_config_for_command(
+                parse_global_toml(toml).unwrap(),
+                &cli,
+                &Config::default(),
+            )
+            .publish_ports
+        };
+        assert_eq!(for_command("openchamber"), vec![3000, 4096]);
+        assert_eq!(for_command("claude"), vec![3000]);
     }
 
     #[test]
@@ -4893,13 +6053,15 @@ ro_maps = []
     }
 
     #[test]
-    fn forward_ports_are_never_saved_into_the_project() {
+    fn trusted_launch_only_network_grants_are_never_saved_into_the_project() {
         let cli = CliArgs {
             forward_ports: vec![49374],
+            allow_private_hosts: vec!["git.internal.example".into()],
             ..CliArgs::default()
         };
         let project = Config {
             forward_ports: vec![5432],
+            allow_private_hosts: vec!["registry.internal.example".into()],
             ..Config::default()
         };
         let auto = project_config_for_auto_save(
@@ -4908,9 +6070,11 @@ ro_maps = []
             Path::new("/project"),
         );
         assert!(auto.forward_ports.is_empty());
+        assert!(auto.allow_private_hosts.is_empty());
         let init =
             project_config_for_init(&cli, project, Path::new("/project"));
         assert!(init.forward_ports.is_empty());
+        assert!(init.allow_private_hosts.is_empty());
     }
 
     #[test]
@@ -6588,7 +7752,7 @@ hide_dotdirs = [".my_secrets"]
 
     #[test]
     fn save_and_load_roundtrip() {
-        let _cwd = CWD_LOCK.lock().unwrap();
+        let _cwd = cwd_guard();
         let dir = std::env::temp_dir()
             .join(format!("ai-jail-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6598,6 +7762,7 @@ hide_dotdirs = [".my_secrets"]
         std::env::set_current_dir(&dir).unwrap();
 
         let config = Config {
+            runtime_harnesses: Vec::new(),
             command: vec!["codex".into()],
             rw_maps: vec![PathBuf::from("/tmp/shared")],
             ro_maps: vec![],
@@ -6618,8 +7783,14 @@ hide_dotdirs = [".my_secrets"]
             gcloud: None,
             docker_config: None,
             kvm: None,
+            prompt_hosts: None,
             network: None,
             macos_host_ipc: None,
+            macos_chromium: None,
+            macos_trustd: None,
+            allow_pty: None,
+            allow_loopback_listen: None,
+            allow_loopback_connect: None,
             x11: None,
             host_shm: None,
             terminal_passthrough: None,
@@ -6642,7 +7813,9 @@ hide_dotdirs = [".my_secrets"]
             systemd_user: Some(true),
             allow_tcp_ports: vec![32000],
             allow_hosts: vec![],
+            allow_private_hosts: vec![],
             forward_ports: vec![],
+            publish_ports: vec![],
             claude_dir: None,
             agent_state: None,
             inherit_env: None,
@@ -6674,7 +7847,7 @@ hide_dotdirs = [".my_secrets"]
 
     #[test]
     fn save_rejects_symlink_target() {
-        let _cwd = CWD_LOCK.lock().unwrap();
+        let _cwd = cwd_guard();
         let dir = std::env::temp_dir()
             .join(format!("ai-jail-test-{}-symlink", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

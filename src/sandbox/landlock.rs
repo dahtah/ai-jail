@@ -326,6 +326,10 @@ fn apply_net_rules(
                 created = created
                     .add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
             }
+            for &port in allowed_bind_ports(config) {
+                created =
+                    created.add_rule(NetPort::new(port, AccessNet::BindTcp))?;
+            }
             created.restrict_self()
         });
 
@@ -399,14 +403,24 @@ fn apply_net_rules(
 /// `--allow-tcp-port` entries plus, in filtered-egress mode, the
 /// in-sandbox proxy bridge port (see apply_net_rules), plus every
 /// `--forward-port` -- each has a bridge on in-sandbox loopback, and
-/// like the proxy bridge port it names nothing else inside the netns.
+/// like the proxy bridge port it names nothing else inside the netns --
+/// plus every `--publish-port`, so the agent can reach its own service.
 fn allowed_connect_ports(config: &Config) -> Vec<u16> {
     let mut ports = config.allow_tcp_ports().to_vec();
     if config.network_mode() == crate::config::NetworkMode::Filtered {
         ports.push(crate::proxy::BRIDGE_PORT);
     }
     ports.extend_from_slice(config.forward_ports());
+    ports.extend_from_slice(config.publish_ports());
     ports
+}
+
+/// TCP ports the lockdown net ruleset allows BindTcp to: every
+/// `--publish-port`, where the jailed service must listen for the
+/// publish bridge to reach it. Inside the private netns the port is only
+/// reachable on loopback and through that bridge.
+fn allowed_bind_ports(config: &Config) -> &[u16] {
+    config.publish_ports()
 }
 
 /// Lockdown paths: minimal set for a read-only sandbox.
@@ -654,22 +668,44 @@ fn collect_normal_paths_with_mounted_paths(
         rw.push(dot_local);
     }
 
-    // $HOME/.claude.json: read-write — Claude Code stores its
-    // auth token and settings here. Must be writable so the
-    // agent can update its own config during bootstrap.
-    // Command-specific agent state is a trusted capability
-    // (bwrap only mounts the file with agent_state enabled) and a
-    // user hide of ".claude" wins over the capability.
-    let claude_json = home.join(".claude.json");
-    if !private_home
-        && config.agent_state_enabled()
-        && !super::is_dotdir_denied(".claude", &config.hide_dotdirs, &[])
-        && claude_json.is_file()
-    {
-        if verbose {
-            output::verbose("Landlock: ~/.claude.json rw");
+    // File-shaped harness state needs an explicit Landlock write allowance;
+    // directory state is already covered by the normal home rules.
+    if !private_home && config.agent_state_enabled() {
+        for state in
+            config
+                .effective_harnesses()
+                .into_iter()
+                .flat_map(|harness| {
+                    crate::authority_inventory::resolve_harness_state(
+                        harness,
+                        crate::authority_inventory::LocationBasis::Home,
+                        crate::authority_inventory::Platform::Linux,
+                        &home,
+                    )
+                })
+        {
+            if !matches!(
+                state.authority.exposure,
+                crate::authority_inventory::ExposureMode::HarnessState {
+                    kind: crate::authority_inventory::StateKind::File,
+                    ..
+                }
+            ) || super::is_dotdir_denied(
+                crate::authority_inventory::state_hide_scope(state.authority),
+                &config.hide_dotdirs,
+                &[],
+            ) || !state.path.is_file()
+            {
+                continue;
+            }
+            if verbose {
+                output::verbose(&format!(
+                    "Landlock: {} rw",
+                    state.path.display()
+                ));
+            }
+            rw.push(state.path);
         }
-        rw.push(claude_json);
     }
 
     // claude_dir: read-write — custom directory for Claude Code
@@ -1203,6 +1239,48 @@ mod tests {
     }
 
     #[test]
+    fn inventory_file_state_receives_landlock_write_permission() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-landlock-inventory-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let file_state = crate::authority_inventory::resolve_harness_state(
+            "claude",
+            crate::authority_inventory::LocationBasis::Home,
+            crate::authority_inventory::Platform::Linux,
+            &home,
+        )
+        .into_iter()
+        .find(|state| {
+            matches!(
+                state.authority.exposure,
+                crate::authority_inventory::ExposureMode::HarnessState {
+                    kind: crate::authority_inventory::StateKind::File,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+        std::fs::write(&file_state.path, b"{}").unwrap();
+        let config = Config {
+            command: vec!["claude".into()],
+            private_home: Some(false),
+            agent_state: Some(true),
+            no_gpu: Some(true),
+            no_docker: Some(true),
+            ..Config::default()
+        };
+        let (_, writable) =
+            collect_normal_paths(&config, Path::new("/tmp/project"), false);
+        assert!(writable.contains(&file_state.path));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn lockdown_paths_root_is_readable() {
         let (ro, _) = collect_lockdown_paths(
             &Config::default(),
@@ -1699,6 +1777,23 @@ mod tests {
             allowed_connect_ports(&config),
             vec![crate::proxy::BRIDGE_PORT, 49374]
         );
+    }
+
+    #[test]
+    fn lockdown_lets_the_service_bind_and_reach_published_ports() {
+        let config = Config {
+            lockdown: Some(true),
+            forward_ports: vec![49374],
+            publish_ports: vec![4096],
+            ..Config::default()
+        };
+        assert_eq!(allowed_connect_ports(&config), vec![49374, 4096]);
+        assert_eq!(allowed_bind_ports(&config), &[4096]);
+        let forward_only = Config {
+            publish_ports: vec![],
+            ..config
+        };
+        assert!(allowed_bind_ports(&forward_only).is_empty());
     }
 
     #[test]

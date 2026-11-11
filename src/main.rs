@@ -2,20 +2,26 @@
 compile_error!("ai-jail only supports Linux and macOS");
 
 mod audit;
+mod authority_inventory;
 mod bootstrap;
 mod cli;
 #[cfg(target_os = "macos")]
 mod codex_ps;
 mod command;
 mod config;
+mod config_store;
+mod forge_auth;
 mod fsutil;
 mod github_auth;
+mod integration;
+mod onboarding;
 mod output;
 mod proxy;
 mod pty;
 mod sandbox;
 mod secret;
 mod signals;
+mod ssh_restricted;
 mod statusbar;
 
 #[cfg(test)]
@@ -44,6 +50,39 @@ fn command_needs_direct_tty(command: &[String]) -> bool {
         command::effective_name(command),
         Some("crush") | Some("opencode") | Some("vibe")
     )
+}
+
+/// How long a host prompt waits for an answer before counting as a deny.
+#[cfg(target_os = "linux")]
+const HOST_PROMPT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// Interactive host prompt (`--prompt-hosts`) for the egress proxy, never
+/// under `--lockdown`. Without a trusted `notify-send`, hosts outside the
+/// allowlist stay refused as before.
+#[cfg(target_os = "linux")]
+fn host_prompt(
+    config: &config::Config,
+) -> Option<std::sync::Arc<dyn proxy::HostPrompt>> {
+    if !config.prompt_hosts_enabled() || config.lockdown_enabled() {
+        return None;
+    }
+    let Some(program) = sandbox::bwrap::trusted_system_binary("notify-send")
+    else {
+        output::warn(
+            "--prompt-hosts: no trusted notify-send found; hosts outside \
+             the allowlist stay refused",
+        );
+        return None;
+    };
+    let label = command::effective_name(&config.command)
+        .unwrap_or("the agent")
+        .to_string();
+    Some(std::sync::Arc::new(proxy::NotifySendPrompt {
+        program,
+        label,
+        timeout: HOST_PROMPT_TIMEOUT,
+    }))
 }
 
 fn command_is_browser(command: &[String]) -> bool {
@@ -105,6 +144,34 @@ fn apply_browser_profile(config: &mut config::Config, command_trusted: bool) {
     }
 }
 
+/// A one-line hint for a browser profile that will not get a window: on
+/// Linux the display is an explicit opt-in, and without it the browser
+/// exits with only its own "failed to connect to display" error. Silent
+/// when there is no display on the host to pass, under lockdown (which
+/// has its own warning above), and on macOS, where the display is
+/// system-level.
+fn browser_display_hint(
+    config: &config::Config,
+    host_has_display: bool,
+) -> Option<&'static str> {
+    (cfg!(target_os = "linux")
+        && host_has_display
+        && config.browser_profile().is_some()
+        && !config.lockdown_enabled()
+        && !config.display_enabled()
+        && !config.x11_enabled())
+    .then_some(
+        "ai-jail: browser profile without --display: the browser cannot \
+         open a window — pass --display (or --x11 for an X11-only browser)",
+    )
+}
+
+fn host_has_display() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
 /// Phantom credentials (issue #135): validate every `secret_hosts`
 /// binding and rewrite the bound `env_pass` entries to placeholders,
 /// moving the real values into supervisor-side `SecretBinding`s for the
@@ -136,35 +203,41 @@ fn prepare_secrets(
                 "--secret {key}: host must be a bare hostname, not {host:?}"
             ));
         }
-        if !proxy::allowlist_matches(config.allow_hosts(), &host) {
+        if !config.host_is_allowlisted(&host) {
             return Err(format!(
-                "--secret {key}: {host} is not in allow_hosts (pass --allow-host {host})"
+                "--secret {key}: {host} is not in allow_hosts or allow_private_hosts \
+                 (pass --allow-host {host} or --allow-private-host {host})"
             ));
         }
         // Resolve the value the child would actually receive. apply_env_pass
-        // applies entries in order and the last one wins, so the effective
-        // value is the LAST matching entry, not the first. Rewriting only the
+        // applies entries in order, skipping bare variables absent from the
+        // host, so the effective value is the LAST matching entry that has a
+        // value, not the first. Rewriting only the
         // first (the previous behaviour) left a later `KEY=real` entry intact,
         // and the child received the real value despite phantomization
         // (advisory-class duplicate-entry bypass). Match by parsed key so a
         // value containing '=' cannot be mistaken for the name.
-        let last = config.env_pass.iter().rev().find_map(|entry| {
-            config::parse_env_entry(entry)
-                .ok()
-                .filter(|(name, _)| *name == key.as_str())
+        let mut named = false;
+        let real = config.env_pass.iter().rev().find_map(|entry| {
+            let (name, explicit) = config::parse_env_entry(entry).ok()?;
+            if name != key {
+                return None;
+            }
+            named = true;
+            explicit
+                .map(str::to_string)
+                .or_else(|| std::env::var(&key).ok())
         });
-        let Some((_, explicit)) = last else {
-            return Err(format!(
-                "--secret {key}: {key} is not in the sandbox env; pass it via --env or --env-from-file"
-            ));
-        };
-        let real = match explicit {
-            Some(value) => value.to_string(),
-            None => std::env::var(&key).map_err(|_| {
+        let Some(real) = real else {
+            return Err(if named {
                 format!(
                     "--secret {key}: {key} is named in --env but not set in the host environment"
                 )
-            })?,
+            } else {
+                format!(
+                    "--secret {key}: {key} is not in the sandbox env; pass it via --env or --env-from-file"
+                )
+            });
         };
         let binding = secret::SecretBinding::new(&key, &real, &host);
         // Remove EVERY entry for this key, then insert exactly one placeholder,
@@ -219,6 +292,28 @@ fn test_allow_private() -> bool {
     false
 }
 
+/// GHSA-v2fr-83mr-f9cg, open question A: when the effective command came
+/// from an untrusted project `.ai-jail` and names a known API harness,
+/// the harness defaults still provision its credentials (state dir
+/// mounted read-write, API key forwarded, API hosts default-allowed).
+/// Selecting what runs is an allowed project power; silently gaining the
+/// user's agent credentials is not — the launch warns. Returns the
+/// harness name when the warning applies.
+fn untrusted_project_command_carries_credentials(
+    command_from_untrusted_project: bool,
+    config: &config::Config,
+) -> Option<String> {
+    if !command_from_untrusted_project || !config.agent_state_enabled() {
+        return None;
+    }
+    let name = command::effective_name(&config.command)?;
+    if command::is_known_api_agent(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
 /// Network-mode contradiction checks, all fail-closed at launch.
 /// `--allow-tcp-port` stays dead (the filtered-egress proxy is the
 /// strictly better answer, docs/connect-proxy-plan.md), and filtered
@@ -227,24 +322,66 @@ fn validate_network_flags(config: &config::Config) -> Result<(), String> {
     if !config.allow_tcp_ports().is_empty() {
         return Err("--allow-tcp-port is disabled (UDP cannot be isolated); use --allow-host for filtered egress instead".into());
     }
-    if config.network_enabled() && !config.allow_hosts().is_empty() {
-        return Err("--network and --allow-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+    if config.network_enabled() && config.has_filtered_hosts() {
+        return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
     }
-    if config.browser_profile().is_some() && !config.allow_hosts().is_empty() {
-        return Err("--browser and --allow-host cannot be combined: browsers need real DNS and many domains".into());
+    if config.browser_profile().is_some() && config.has_filtered_hosts() {
+        return Err("--browser and --allow-host/--allow-private-host cannot be combined: browsers need real DNS and many domains".into());
     }
-    validate_forward_ports(config)
+    validate_forward_ports(config)?;
+    validate_publish_ports(config)
+}
+
+/// `--publish-port` contradiction checks, fail-closed at launch. The
+/// forward rules apply, mirrored: a publish only means something while
+/// the sandbox has its own loopback, which also rules out macOS (the
+/// sandbox shares the host's network stack there). A port cannot be
+/// both forwarded and published: both bridges would claim it in here.
+fn validate_publish_ports(config: &config::Config) -> Result<(), String> {
+    if config.publish_ports().is_empty() {
+        return Ok(());
+    }
+    if cfg!(not(target_os = "linux")) {
+        return Err("--publish-port is supported on Linux only".into());
+    }
+    if config.network_enabled() {
+        return Err("--network and --publish-port are mutually exclusive: with unrestricted network the sandbox already listens on the host's loopback".into());
+    }
+    for &port in config.publish_ports() {
+        if port == 0 {
+            return Err("--publish-port 0 is not a port".into());
+        }
+        if port < 1024 {
+            return Err(format!(
+                "--publish-port {port}: ports below 1024 are not supported"
+            ));
+        }
+        if port == proxy::BRIDGE_PORT {
+            return Err(format!(
+                "--publish-port {port} is reserved for the proxy bridge"
+            ));
+        }
+        if config.forward_ports().contains(&port) {
+            return Err(format!(
+                "--forward-port {port} and --publish-port {port} cannot be combined: both need the sandbox's 127.0.0.1:{port}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `--forward-port` contradiction checks, fail-closed at launch. A
-/// forward only means something across a private netns; the in-sandbox
-/// bridge port is taken; port 0 names no service.
+/// forward only means something while the host loopback is otherwise
+/// unreachable; the in-sandbox bridge port is taken; port 0 names no
+/// service.
 fn validate_forward_ports(config: &config::Config) -> Result<(), String> {
     if config.forward_ports().is_empty() {
         return Ok(());
     }
-    if cfg!(not(target_os = "linux")) {
-        return Err("--forward-port is Linux-only: it relays across the sandbox's private network namespace".into());
+    if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+        return Err(
+            "--forward-port is supported on Linux and macOS only".into()
+        );
     }
     if config.network_enabled() {
         return Err("--network and --forward-port are mutually exclusive: with unrestricted network the host's loopback is already reachable".into());
@@ -253,17 +390,16 @@ fn validate_forward_ports(config: &config::Config) -> Result<(), String> {
         if port == 0 {
             return Err("--forward-port 0 is not a port".into());
         }
-        // The sandbox's own network namespace keeps the kernel default
-        // ip_unprivileged_port_start (1024), and the bridge holds no
-        // capability to bind below it.
+        // The Linux netns keeps ip_unprivileged_port_start (1024) and the
+        // bridge port; macOS refuses the same ports so one entry fits both.
         if port < 1024 {
             return Err(format!(
-                "--forward-port {port}: ports below 1024 cannot be bound inside the sandbox"
+                "--forward-port {port}: ports below 1024 are not supported"
             ));
         }
         if port == proxy::BRIDGE_PORT {
             return Err(format!(
-                "--forward-port {port} collides with the in-sandbox proxy bridge port"
+                "--forward-port {port} is reserved for the proxy bridge"
             ));
         }
     }
@@ -401,6 +537,352 @@ fn toolchain_dest_already_mapped(config: &config::Config, spec: &str) -> bool {
         .any(|entry| dest(entry) == target)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct FinalizedLaunch {
+    pub(crate) config: config::Config,
+    secrets: Vec<secret::SecretBinding>,
+    github_warning: Option<&'static str>,
+    restricted_ssh: Option<ssh_restricted::Plan>,
+    pub(crate) reviewed_forge: ReviewedForge,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ReviewedForge {
+    /// Legacy/non-onboarding launches did not present forge authority in the
+    /// access overview and retain the established attach behavior.
+    Unreviewed,
+    /// Onboarding confirmed the exact metadata snapshot, including absence.
+    Reviewed(Option<forge_auth::AuthorityPreview>),
+}
+
+impl ReviewedForge {
+    pub(crate) fn verify(
+        &self,
+        actual: Option<&forge_auth::Runtime>,
+    ) -> Result<(), String> {
+        match (self, actual) {
+            (Self::Unreviewed, _) | (Self::Reviewed(None), None) => Ok(()),
+            (Self::Reviewed(Some(expected)), Some(actual))
+                if expected.matches_runtime(actual) => Ok(()),
+            (Self::Reviewed(None), Some(_)) => Err(
+                "Forge authority appeared after confirmation; confirm access again before launch"
+                    .into(),
+            ),
+            (Self::Reviewed(Some(_)), None) => Err(
+                "Confirmed forge authority disappeared before launch; confirm access again"
+                    .into(),
+            ),
+            (Self::Reviewed(Some(_)), Some(_)) => Err(
+                "Forge authority changed after confirmation; confirm access again before launch"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// Immutable owner of all post-finalization launch authority. Production and
+/// tests use these same final-consumer methods, so no code between preview and
+/// proxy/sandbox handoff can replace or mutate the finalized policy.
+struct LaunchRunner {
+    finalized: FinalizedLaunch,
+    restricted_ssh: Option<ssh_restricted::Runtime>,
+    forge: Option<forge_auth::Runtime>,
+}
+
+impl LaunchRunner {
+    fn new(finalized: FinalizedLaunch) -> Self {
+        Self {
+            finalized,
+            restricted_ssh: None,
+            forge: None,
+        }
+    }
+
+    fn config(&self) -> &config::Config {
+        &self.finalized.config
+    }
+
+    fn github_warning(&self) -> Option<&'static str> {
+        self.finalized.github_warning
+    }
+
+    fn finish_proxy_config(
+        &self,
+        mut proxy_config: proxy::ProxyConfig,
+    ) -> proxy::ProxyConfig {
+        proxy_config.secrets = self.finalized.secrets.clone();
+        proxy_config
+    }
+
+    fn build_sandbox<R>(
+        &self,
+        builder: impl FnOnce(&config::Config) -> R,
+    ) -> R {
+        builder(&self.finalized.config)
+    }
+
+    fn start_restricted_ssh(&mut self) -> Result<(), String> {
+        if let Some(plan) = &self.finalized.restricted_ssh {
+            self.restricted_ssh = Some(plan.start()?);
+        }
+        Ok(())
+    }
+
+    fn attach_forge(
+        &mut self,
+        store: &config_store::StorePaths,
+    ) -> Result<(), String> {
+        if self.finalized.config.lockdown_enabled() {
+            return Ok(());
+        }
+        let runtime = forge_auth::prepare(store)?;
+        self.finalized.reviewed_forge.verify(runtime.as_ref())?;
+        if let Some(runtime) = runtime {
+            runtime.apply(&mut self.finalized.config);
+            self.forge = Some(runtime);
+        }
+        Ok(())
+    }
+}
+
+/// Apply every host-derived launch mutation exactly once. The returned config
+/// is the immutable policy rendered to the user and later passed to sandbox
+/// execution; supervisor-only secrets stay beside it.
+#[cfg(test)]
+pub(crate) fn finalize_launch_config(
+    config: config::Config,
+    project: &std::path::Path,
+    dry_run: bool,
+) -> Result<FinalizedLaunch, String> {
+    finalize_launch_config_with_ssh(config, project, dry_run, None)
+}
+
+pub(crate) fn finalize_launch_config_with_ssh(
+    mut config: config::Config,
+    project: &std::path::Path,
+    dry_run: bool,
+    restricted_ssh: Option<ssh_restricted::Policy>,
+) -> Result<FinalizedLaunch, String> {
+    if config.lockdown_enabled() {
+        forge_auth::strip_runtime(&mut config);
+    }
+    if config.mise_enabled() && !config.lockdown_enabled() {
+        for dir in sandbox::mise_auto_map_dirs() {
+            if !config.ro_maps.contains(&dir) && !config.rw_maps.contains(&dir)
+            {
+                config.ro_maps.push(dir);
+            }
+        }
+        if !config.env_pass.iter().any(|entry| {
+            entry == "MISE_NOT_FOUND_AUTO_INSTALL"
+                || entry.starts_with("MISE_NOT_FOUND_AUTO_INSTALL=")
+        }) {
+            config
+                .env_pass
+                .push("MISE_NOT_FOUND_AUTO_INSTALL=false".into());
+        }
+    }
+    if !config.mise_enabled()
+        && !config.lockdown_enabled()
+        && sandbox::command_is_mise_wrapper(&config)
+    {
+        let name = config.command.first().map(String::as_str).unwrap_or("");
+        output::warn(&format!(
+            "{name} is a mise command wrapper, and mise integration is off, \
+             so mise cannot find its tools or config in the sandbox and \
+             {name} will likely fail to start. Launch with --mise."
+        ));
+    }
+    if config.toolchains_enabled() && !config.lockdown_enabled() {
+        let maps = sandbox::toolchain_maps();
+        for spec in maps.ro {
+            if !toolchain_dest_already_mapped(&config, &spec) {
+                config.ro_maps.push(spec.into());
+            }
+        }
+        for spec in maps.rw {
+            if !toolchain_dest_already_mapped(&config, &spec) {
+                config.rw_maps.push(spec.into());
+            }
+        }
+    }
+    if default_agent_api_egress_applies(&config)
+        && sandbox::unprivileged_netns_available()
+    {
+        for host in command::default_egress_hosts_for(
+            &config.runtime_harnesses,
+            &config.command,
+        ) {
+            if !config.allow_hosts.iter().any(|allowed| allowed == host) {
+                config.allow_hosts.push((*host).into());
+            }
+        }
+    }
+    if default_registry_egress_applies(&config)
+        && sandbox::unprivileged_netns_available()
+    {
+        for host in sandbox::TOOLCHAIN_REGISTRY_HOSTS {
+            if !config.allow_hosts.iter().any(|allowed| allowed == host) {
+                config.allow_hosts.push((*host).into());
+            }
+        }
+    }
+    if !config.lockdown_enabled() {
+        for path in sandbox::credential_ro_paths(&config) {
+            let spec = path.to_string_lossy().into_owned();
+            if !toolchain_dest_already_mapped(&config, &spec) {
+                config.ro_maps.push(path);
+            }
+        }
+    }
+    if config.agent_state_enabled() {
+        let harnesses: Vec<String> = config
+            .effective_harnesses()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        for name in &harnesses {
+            for var in command::harness_api_key_env(name) {
+                if std::env::var_os(var).is_some()
+                    && !config.env_pass.iter().any(|entry| {
+                        entry == var || entry.starts_with(&format!("{var}="))
+                    })
+                {
+                    config.env_pass.push((*var).into());
+                }
+            }
+        }
+    }
+    if !config.env_from_file.is_empty() {
+        let mut entries =
+            config::load_env_files(&config.env_from_file, project)?;
+        entries.extend(config.env_pass);
+        config.env_pass = entries;
+    }
+    let github = github_auth::prepare(&mut config, project, dry_run);
+    if let Some(path) = github.config_dir.filter(|path| path.is_dir()) {
+        let spec = path.to_string_lossy().into_owned();
+        if !toolchain_dest_already_mapped(&config, &spec) {
+            config.ro_maps.push(path);
+        }
+    }
+    let restricted_ssh = if config.ssh_enabled() || config.lockdown_enabled() {
+        None
+    } else if let Some(policy) = restricted_ssh {
+        if !config.network_enabled() {
+            return Err(format!(
+                "{} Selected-key SSH needs Unrestricted network (OPEN): filtered egress carries HTTP(S), not native SSH. Enable it knowingly or disable SSH.",
+                onboarding::messages::SSH_NETWORK_ID
+            ));
+        }
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "HOME is required for restricted SSH".to_string())?;
+        Some(ssh_restricted::plan(policy, &mut config, &home)?)
+    } else {
+        None
+    };
+    let secrets = prepare_secrets(&mut config)?;
+    Ok(FinalizedLaunch {
+        config,
+        secrets,
+        github_warning: github.warning,
+        restricted_ssh,
+        reviewed_forge: ReviewedForge::Unreviewed,
+    })
+}
+
+fn build_onboarding_effective(
+    global: config::Config,
+    proposed: config::Config,
+    cli: &cli::CliArgs,
+    constraints: config::Config,
+    project: &std::path::Path,
+    trusted_constraints: bool,
+) -> Result<config::Config, String> {
+    let trusted = config::merge_trusted_project(global, proposed);
+    let baseline = config::merge(cli, trusted);
+    let mut effective = if trusted_constraints {
+        config::merge_trusted_project(baseline, constraints)
+    } else {
+        config::merge_with_global_report(baseline, constraints, project).0
+    };
+    if !cli.command.is_empty() {
+        effective.command = cli.command.clone();
+    }
+    config::absolutize_user_paths(&mut effective, project);
+    apply_browser_profile(&mut effective, true);
+    Ok(effective)
+}
+
+fn build_noninteractive_onboarding_effective(
+    global: &config::Config,
+    harness: &str,
+    cli: &cli::CliArgs,
+    constraints: config::Config,
+    project: &std::path::Path,
+) -> Result<config::Config, String> {
+    // Project the global layer through the same monotonic merge used for an
+    // untrusted project, then remove the few path/list fields whose presence
+    // itself grants authority. This retains lockdown, masks, deny paths, and
+    // every explicit disable while dropping host access.
+    let mut restrictions =
+        config::monotonic_project_constraints(global, project);
+    restrictions.command.clear();
+    restrictions.ro_maps.clear();
+    restrictions.rw_maps.clear();
+    restrictions.overlay_maps.clear();
+    restrictions.mask_exceptions.clear();
+    restrictions.deny_path_exceptions.clear();
+    restrictions.allow_hosts.clear();
+    restrictions.allow_private_hosts.clear();
+    restrictions.allow_tcp_ports.clear();
+    restrictions.forward_ports.clear();
+    restrictions.publish_ports.clear();
+    restrictions.claude_dir = None;
+    restrictions.env_pass.clear();
+    restrictions.env_from_file.clear();
+    restrictions.secret_hosts.clear();
+    restrictions.trust_project_config.clear();
+    restrictions.browser_profile = None;
+    let automatic_api =
+        restrictions.network != Some(false) && !restrictions.lockdown_enabled();
+    let mut safe_grants = onboarding::Selection {
+        api_access: automatic_api,
+        ..onboarding::Selection::default()
+    }
+    .grants(harness);
+    safe_grants.no_mise = Some(true);
+    build_onboarding_effective(
+        restrictions,
+        safe_grants,
+        cli,
+        constraints,
+        project,
+        false,
+    )
+}
+
+fn materialize_approved_env_names(
+    names: &[String],
+    allow_missing: bool,
+) -> Result<Vec<String>, String> {
+    let mut materialized = Vec::new();
+    for name in names {
+        onboarding::validate_env_name(name)?;
+        if std::env::var_os(name).is_some() {
+            materialized.push(name.clone());
+        } else if !allow_missing {
+            return Err(format!(
+                "{} Approved host environment variable {} is missing. Run `ai-jail configure HARNESS` to remove it or restore it before launch",
+                onboarding::messages::ENV_MISSING_ID,
+                output::escape_control_bytes(name)
+            ));
+        }
+    }
+    Ok(materialized)
+}
+
 fn run_landlock_exec(cli: &cli::CliArgs) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
 
@@ -430,16 +912,34 @@ fn run_landlock_exec(cli: &cli::CliArgs) -> Result<i32, String> {
     #[cfg(target_os = "linux")]
     if let Some(port) = cli.proxy_bridge_port {
         spawn_bridge(
+            "--proxy-bridge",
             port,
             std::path::Path::new(proxy::IN_SANDBOX_SOCK_PATH),
-            false,
+            None,
         )?;
     }
     // Port forwards: the same bridge, one per port, pumping into the
     // host-side forward socket bwrap mounted at the per-port path.
     #[cfg(target_os = "linux")]
     for &port in config.forward_ports() {
-        spawn_bridge(port, &proxy::forward_in_sandbox_path(port), true)?;
+        spawn_bridge(
+            "--proxy-bridge",
+            port,
+            &proxy::forward_in_sandbox_path(port),
+            Some("--forward-port"),
+        )?;
+    }
+    // Published ports: the reverse bridge, one per port, connected to the
+    // supervisor's socket before the agent runs so it is the only peer
+    // the supervisor ever accepts there.
+    #[cfg(target_os = "linux")]
+    for &port in config.publish_ports() {
+        spawn_bridge(
+            "--publish-bridge",
+            port,
+            &proxy::publish_in_sandbox_path(port),
+            Some("--publish-port"),
+        )?;
     }
 
     // Apply Landlock inside the sandbox (after bwrap namespace setup).
@@ -493,23 +993,27 @@ fn run_landlock_exec(cli: &cli::CliArgs) -> Result<i32, String> {
     Err(format!("Failed to exec {}: {err}", cli.command[0]))
 }
 
-/// Spawn an in-sandbox bridge (127.0.0.1:<port> -> Unix `socket`) as a
-/// child of the landlock wrapper: the filtered-egress proxy bridge, or a
-/// `--forward-port` bridge. Fatal on spawn failure: without the bridge,
-/// the port the launch asked for silently leads nowhere. The child is
-/// never reaped or waited on -- it lives exactly as long as the
-/// sandbox's pid namespace (see the call site).
+/// Spawn an in-sandbox bridge as a child of the landlock wrapper, in the
+/// internal `mode` (`--proxy-bridge`: 127.0.0.1:<port> -> Unix `socket`,
+/// for filtered egress and each `--forward-port`; `--publish-bridge`:
+/// Unix `socket` -> 127.0.0.1:<port>, for each `--publish-port`). Fatal
+/// on spawn failure: without the bridge, the port the launch asked for
+/// silently leads nowhere. The child is never reaped or waited on -- it
+/// lives exactly as long as the sandbox's pid namespace (see the call
+/// site).
 ///
-/// With `wait_ready`, also fatal when the bridge cannot bind, and the
-/// agent is not exec'd until the port is listening: the bridge reports
-/// `ready` on a piped stdout once bound, and exits (EOF) if it cannot.
-/// Without it (the proxy bridge) behaviour is unchanged: the bridge
-/// inherits the agent's stdout, which it must never write to.
+/// With `wait_ready_for` (the launch flag, for the error), also fatal
+/// when the bridge cannot come up, and the agent is not exec'd until it
+/// has: the bridge reports `ready` on a piped stdout once bound (or
+/// connected), and exits (EOF) if it cannot. Without it (the proxy
+/// bridge) behaviour is unchanged: the bridge inherits the agent's
+/// stdout, which it must never write to.
 #[cfg(target_os = "linux")]
 fn spawn_bridge(
+    mode: &str,
     port: u16,
     socket: &std::path::Path,
-    wait_ready: bool,
+    wait_ready_for: Option<&str>,
 ) -> Result<(), String> {
     use std::io::BufRead;
     let exe = std::env::current_exe().map_err(|e| {
@@ -517,14 +1021,14 @@ fn spawn_bridge(
     })?;
     let mut command = std::process::Command::new(exe);
     command
-        .arg("--proxy-bridge")
+        .arg(mode)
         .arg(port.to_string())
         .arg(socket)
-        // The internal-mode marker --proxy-bridge refuses to run
-        // without; an agent that can already reach the proxy socket
+        // The internal-mode marker both bridge modes refuse to run
+        // without; an agent that can already reach the bridge socket
         // gains nothing by setting it itself.
         .env("AI_JAIL_PROXY_BRIDGE", "1");
-    if wait_ready {
+    if wait_ready_for.is_some() {
         command
             .env(proxy::BRIDGE_READY_ENV, "1")
             .stdout(std::process::Stdio::piped());
@@ -532,7 +1036,7 @@ fn spawn_bridge(
     let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to spawn the bridge on {port}: {e}"))?;
-    if wait_ready {
+    if let Some(flag) = wait_ready_for {
         let mut line = String::new();
         let ready = child
             .stdout
@@ -541,7 +1045,7 @@ fn spawn_bridge(
             .is_some_and(|r| r.is_ok());
         if !ready || line.trim() != "ready" {
             return Err(format!(
-                "--forward-port {port}: the in-sandbox bridge did not come up"
+                "{flag} {port}: the in-sandbox bridge did not come up"
             ));
         }
     }
@@ -555,7 +1059,9 @@ fn prune_missing_path_entries(
 ) -> Option<(std::ffi::OsString, usize, usize)> {
     let total = std::env::split_paths(path).count();
     let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
-        .filter(|entry| entry.is_dir())
+        // An empty PATH component means the current directory, not a
+        // missing directory. Preserve that spelling and its search order.
+        .filter(|entry| entry.as_os_str().is_empty() || entry.is_dir())
         .collect();
     if kept.len() == total {
         return None;
@@ -569,6 +1075,14 @@ fn prune_missing_path_entries(
 fn validate_write_flags(cli: &cli::CliArgs) -> Result<(), String> {
     if cli.init && cli.save_config == Some(false) {
         return Err("--init conflicts with --no-save-config".into());
+    }
+    if cli.configure.is_some()
+        && (cli.save_config == Some(false) || cli.dry_run || cli.init)
+    {
+        return Err(
+            "configure conflicts with --no-save-config, --dry-run, and --init"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -629,8 +1143,67 @@ fn internal_mode_inherits_quiet(
     inherited_quiet && (landlock_exec || proxy_bridge)
 }
 
-fn run() -> Result<i32, String> {
+#[derive(Clone, Copy)]
+struct PolicyProvenance {
+    source: &'static str,
+    grants: bool,
+    constraints: bool,
+    trusted: bool,
+}
+
+fn policy_provenance(
+    external_present: bool,
+    external_grants: bool,
+    external_constraints: bool,
+    legacy_present: bool,
+    legacy_trusted: bool,
+) -> PolicyProvenance {
+    if external_present {
+        PolicyProvenance {
+            source: "external_store",
+            grants: external_grants,
+            constraints: external_constraints,
+            trusted: external_grants,
+        }
+    } else if legacy_present {
+        PolicyProvenance {
+            source: if legacy_trusted {
+                "legacy_trusted"
+            } else {
+                "legacy_untrusted"
+            },
+            grants: legacy_trusted,
+            constraints: !legacy_trusted,
+            trusted: legacy_trusted,
+        }
+    } else {
+        PolicyProvenance {
+            source: "none",
+            grants: false,
+            constraints: false,
+            trusted: false,
+        }
+    }
+}
+
+fn run(
+    migration_notices: &mut Vec<config_store::MigrationNotice>,
+) -> Result<i32, String> {
     let cli = cli::parse()?;
+    if cli.capabilities {
+        if !cli.json {
+            return Err("capabilities currently requires --json".into());
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&integration::Capabilities::current())
+                .map_err(|e| format!("Cannot serialize capabilities: {e}"))?
+        );
+        return Ok(0);
+    }
+    if let Some(fd) = cli.supervised_exec_fd {
+        return signals::run_supervised_exec(fd, &cli.command);
+    }
     validate_write_flags(&cli)?;
 
     // Suppress info/warn output in --exec mode for clean stdout
@@ -640,7 +1213,7 @@ fn run() -> Result<i32, String> {
 
     let internal_quiet = internal_mode_inherits_quiet(
         cli.landlock_exec,
-        cli.proxy_bridge.is_some(),
+        cli.proxy_bridge.is_some() || cli.publish_bridge.is_some(),
         std::env::var_os("AI_JAIL_QUIET").is_some(),
     );
     if internal_quiet {
@@ -665,6 +1238,24 @@ fn run() -> Result<i32, String> {
     if let Some((port, socket)) = &cli.proxy_bridge {
         return proxy::run_bridge(*port, socket).map(|()| 0);
     }
+    // Internal: the in-sandbox end of a --publish-port, under the same
+    // marker.
+    if cli.publish_bridge.is_some()
+        && std::env::var_os("AI_JAIL_PROXY_BRIDGE").is_none()
+    {
+        return Err(
+            "--publish-bridge is an internal mode, not a launch option".into(),
+        );
+    }
+    if let Some((port, socket)) = &cli.publish_bridge {
+        #[cfg(target_os = "linux")]
+        return proxy::run_publish_bridge(*port, socket).map(|()| 0);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (port, socket);
+            return Err("--publish-bridge is supported on Linux only".into());
+        }
+    }
 
     // Offline audit commands bypass configuration and sandbox setup.
     if cli.audit_show {
@@ -674,33 +1265,137 @@ fn run() -> Result<i32, String> {
         return run_audit_verify(&cli);
     }
 
-    // Load local (./.ai-jail), then command-aware global ($HOME/.ai-jail), merge
-    let project_config = if cli.clean {
+    let invocation_cwd = std::env::current_dir()
+        .map_err(|e| format!("Cannot determine current directory: {e}"))?;
+    let wrapper_requests = integration::RequestSet::load(
+        &cli.request_files,
+        &cli.requests,
+        &invocation_cwd,
+    )?;
+    if cli.configure.is_some() && !onboarding::is_interactive() {
+        let harness = cli.configure.as_deref().unwrap_or("HARNESS");
+        output::error(&format!(
+            "`ai-jail configure {harness}` needs an interactive terminal. No configuration was changed."
+        ));
+        return Ok(2);
+    }
+    let store = config_store::StorePaths::discover(&invocation_cwd)?;
+    // The trusted global strategy may re-key a linked worktree onto its main
+    // checkout's policy. Resolve it before forge and migration use the store.
+    let strategy = config_store::load_project_strategy(&store)?;
+    let store = store.with_project_strategy(strategy)?;
+    if store.ignored_directory_policy().is_some() {
+        // Restrictions saved for this directory stop applying, so say so
+        // even under --exec quiet.
+        output::security_warn(&format!(
+            "project_strategy = repo-root: using the policy of {}; the saved policy for {} is ignored",
+            store.policy_root().display(),
+            store.canonical_project.display()
+        ));
+    }
+    if let Some(command) = &cli.forge {
+        return forge_auth::run_command(command, &store);
+    }
+    // --no-save-config suppresses profile/constraint auto-save, not the
+    // security migration from repository-local policy into the trusted store.
+    let migration_writes_allowed = !cli.dry_run && !cli.status;
+    if migration_writes_allowed && store.available {
+        config_store::migrate(&store, !cli.clean, migration_notices)?;
+    }
+
+    // New external policy has explicit provenance. Compatibility reads retain
+    // legacy behavior in read-only modes until a writable launch migrates it.
+    let mut stored_project = if cli.clean {
+        config_store::LoadedProject::default()
+    } else if cli.status && cli.json {
+        config_store::load_project_for_status(&store)?
+    } else {
+        config_store::load_project(&store)?
+    };
+    let mut status_blockers: Vec<(String, String)> = stored_project
+        .validation_blockers
+        .iter()
+        .cloned()
+        .map(|message| ("directory_drift".into(), message))
+        .collect();
+    match materialize_approved_env_names(
+        &stored_project.approved_env_names,
+        cli.configure.is_some(),
+    ) {
+        Ok(env) => stored_project.grants.env_pass.extend(env),
+        Err(error) if cli.status && cli.json => {
+            status_blockers.push(("missing_approved_env".into(), error));
+        }
+        Err(error) => return Err(error),
+    }
+    let legacy_project = if cli.clean || stored_project.present {
         config::Config::default()
     } else {
         config::load()?
     };
-    let global = config::load_global_for_command(&cli, &project_config)?;
-    let baseline = config::merge(&cli, global);
-    let invocation_cwd = std::env::current_dir()
-        .map_err(|e| format!("Cannot determine current directory: {e}"))?;
-    // A project `.ai-jail` is untrusted monotonic policy unless the trusted
-    // global config lists this directory under `trust_project_config`, in
-    // which case it is merged with the same semantics as a global
-    // `[commands.<name>]` table and may enable capabilities.
-    let project_trusted = config::project_config_is_trusted(
-        &baseline.trust_project_config,
-        &invocation_cwd,
+    let using_external_project = stored_project.present;
+    let external_has_grants = stored_project.grants
+        != config::Config::default()
+        || stored_project.restricted_ssh.is_some();
+    let external_has_constraints =
+        stored_project.constraints != config::Config::default();
+    let stored_grants_for_onboarding = stored_project.grants.clone();
+    let stored_env_names_for_onboarding =
+        stored_project.approved_env_names.clone();
+    let stored_wrapper_approvals =
+        stored_project.approved_wrapper_requests.clone();
+    let stored_ssh_for_onboarding = stored_project.restricted_ssh.clone();
+    let stored_ssh_for_launch = stored_project.restricted_ssh.clone();
+    let global_command_selector = if using_external_project {
+        &stored_project.grants
+    } else {
+        &legacy_project
+    };
+    let global_selection = if store.global.exists() {
+        config::global_config_for_command_report(
+            config_store::load_global(&store)?,
+            &cli,
+            global_command_selector,
+        )
+    } else {
+        // Read-only compatibility path. Writable modes migrated this above.
+        config::load_global_for_command_report(&cli, global_command_selector)?
+    };
+    for table in &global_selection.ignored_command_tables {
+        output::security_warn(&format!(
+            "[commands.{}] command ignored because a positional command was supplied; its other settings still apply",
+            table
+        ));
+    }
+    let global = global_selection.config;
+    let onboarding_complete = stored_project.onboarding_complete;
+    let global_for_onboarding = global.clone();
+    let trusted = config::merge_trusted_project(global, stored_project.grants);
+    let project_config = if using_external_project {
+        stored_project.constraints
+    } else {
+        legacy_project
+    };
+    let legacy_project_trusted = !using_external_project
+        && config::project_config_is_trusted(
+            &trusted.trust_project_config,
+            &invocation_cwd,
+        );
+    let provenance = policy_provenance(
+        using_external_project,
+        external_has_grants,
+        external_has_constraints,
+        !cli.clean
+            && !using_external_project
+            && invocation_cwd.join(".ai-jail").is_file(),
+        legacy_project_trusted,
     );
-    let (mut config, security_warnings) = if project_trusted {
-        if cli.verbose {
-            output::verbose(
-                "Project .ai-jail: trusted (listed in global trust_project_config)",
-            );
-        }
+    let project_trusted = provenance.trusted;
+    let baseline = config::merge(&cli, trusted);
+    let (mut config, security_warnings) = if legacy_project_trusted {
         (
             config::merge_trusted_project(baseline, project_config.clone()),
-            Vec::<String>::new(),
+            Vec::new(),
         )
     } else {
         config::merge_with_global_report(
@@ -709,6 +1404,192 @@ fn run() -> Result<i32, String> {
             &invocation_cwd,
         )
     };
+
+    let resolved_harnesses =
+        command::resolve_harnesses(&config.command, &cli.harnesses)?;
+    config.runtime_harnesses = resolved_harnesses.clone();
+    let effective_harness = resolved_harnesses.first().cloned();
+    let configure_only = cli.configure.is_some();
+    let first_run = effective_harness.is_some()
+        && !onboarding_complete
+        && !cli.dry_run
+        && !cli.init
+        && !cli.bootstrap
+        && !cli.status
+        && !cli.clean;
+    let interactive_review =
+        (configure_only || first_run) && onboarding::is_interactive();
+    if !interactive_review
+        && !cli.status
+        && !cli.dry_run
+        && !cli.init
+        && !cli.bootstrap
+    {
+        let pending = wrapper_requests.pending(&stored_wrapper_approvals);
+        if !pending.is_empty() {
+            for request in pending {
+                output::error(&format!(
+                    "Wrapper request from {} is not approved: {} {}",
+                    output::escape_control_bytes(&request.approval.requester),
+                    output::escape_control_bytes(&request.approval.kind),
+                    output::escape_control_bytes(&request.approval.value)
+                ));
+            }
+            let harness = effective_harness.as_deref().unwrap_or("HARNESS");
+            output::error(&format!(
+                "Review requests with `ai-jail configure --harness {harness}`."
+            ));
+            return Ok(integration::EXIT_REQUIRED_GRANT);
+        }
+    }
+    let mut prepared_launch: Option<FinalizedLaunch> = None;
+    let mut final_access_render: Option<(String, Option<bool>, Vec<String>)> =
+        None;
+    let mut skip_project_auto_save = first_run && !interactive_review;
+    if configure_only || first_run {
+        let harness = effective_harness
+            .as_deref()
+            .ok_or_else(|| "configure requires a known harness".to_string())?;
+        if !interactive_review {
+            config = build_noninteractive_onboarding_effective(
+                &global_for_onboarding,
+                harness,
+                &cli,
+                project_config.clone(),
+                &invocation_cwd,
+            )?;
+            onboarding::secure_noninteractive(&mut config, &cli);
+            let selection = onboarding::Selection::from_config(&config);
+            onboarding::render_summary(
+                &selection,
+                harness,
+                &invocation_cwd,
+                false,
+            );
+            final_access_render =
+                Some((harness.to_string(), Some(false), Vec::new()));
+        } else {
+            let editor_config = if onboarding_complete {
+                stored_grants_for_onboarding.clone()
+            } else {
+                config::Config::default()
+            };
+            let outcome = onboarding::run(
+                harness,
+                &invocation_cwd,
+                &editor_config,
+                configure_only,
+                !onboarding_complete,
+                onboarding::EffectiveContext {
+                    global: &global_for_onboarding,
+                    cli: &cli,
+                    constraints: &project_config,
+                    trusted_constraints: legacy_project_trusted,
+                    approved_env_names: &stored_env_names_for_onboarding,
+                    restricted_ssh: stored_ssh_for_onboarding.as_ref(),
+                    requests: &wrapper_requests,
+                    approved_wrapper_requests: &stored_wrapper_approvals,
+                    store: &store,
+                },
+            )?;
+            let (mut profile, save, launch) = match outcome {
+                onboarding::Outcome::SaveAndLaunch(profile) => {
+                    (profile, true, true)
+                }
+                onboarding::Outcome::LaunchOnce(profile) => {
+                    skip_project_auto_save = true;
+                    (profile, false, true)
+                }
+                onboarding::Outcome::SaveOnly(profile) => {
+                    (profile, true, false)
+                }
+                onboarding::Outcome::Cancel => {
+                    eprintln!("{}", onboarding::messages::CANCEL);
+                    return Ok(130);
+                }
+            };
+            if save {
+                config_store::save_project_grants(
+                    &store,
+                    profile.grants.clone(),
+                    profile.approved_env_names.clone(),
+                    profile.approved_wrapper_requests.clone(),
+                    &profile.directory_grants,
+                    profile.restricted_ssh.clone(),
+                )?;
+                eprintln!(
+                    "[OK] Configuration saved\n  Review later: {}",
+                    onboarding::safe_path(&store.project)?
+                );
+            }
+            if launch
+                && !wrapper_requests
+                    .pending(&profile.approved_wrapper_requests)
+                    .is_empty()
+            {
+                output::error(
+                    "One or more wrapper requests were refused; the harness was not started",
+                );
+                return Ok(integration::EXIT_REQUIRED_GRANT);
+            }
+            if !launch {
+                return Ok(0);
+            }
+            config_store::validate_directory_grants(
+                &mut profile.grants,
+                &profile.directory_grants,
+                store.policy_root(),
+            )?;
+            materialize_approved_env_names(&profile.approved_env_names, false)?;
+            let finalized = profile.finalized.take().ok_or_else(|| {
+                "Onboarding launch was not finalized before confirmation"
+                    .to_string()
+            })?;
+            config = finalized.config.clone();
+            prepared_launch = Some(finalized);
+            final_access_render = Some((
+                harness.to_string(),
+                Some(save),
+                profile.approved_env_names,
+            ));
+        }
+    } else if onboarding_complete
+        && let Some(harness) = effective_harness.as_deref()
+        && !cli.dry_run
+        && !cli.init
+        && !cli.bootstrap
+    {
+        config = build_onboarding_effective(
+            global_for_onboarding,
+            stored_grants_for_onboarding,
+            &cli,
+            project_config.clone(),
+            &invocation_cwd,
+            legacy_project_trusted,
+        )?;
+        config.runtime_harnesses = resolved_harnesses.clone();
+        wrapper_requests
+            .apply_approved_runtime(&stored_wrapper_approvals, &mut config);
+        let mut saved_selection = onboarding::Selection::from_config(&config);
+        if cli.ssh != Some(false) && !config.lockdown_enabled() {
+            saved_selection.restricted_ssh = stored_ssh_for_onboarding.clone();
+        }
+        onboarding::render_summary(
+            &saved_selection,
+            harness,
+            &invocation_cwd,
+            true,
+        );
+        final_access_render = Some((
+            harness.to_string(),
+            Some(true),
+            stored_env_names_for_onboarding.clone(),
+        ));
+    }
+    // A project `.ai-jail` is untrusted monotonic policy unless the trusted
+    // global config lists this directory under `trust_project_config`, in
+    // which case it is merged with the same semantics as a global
+    // `[commands.<name>]` table and may enable capabilities.
     // Whether the effective command is trusted for the browser-profile
     // lockdown decision below. It is adopted from the project file only when
     // the CLI gave none and the project supplied one; that command is trusted
@@ -716,9 +1597,29 @@ fn run() -> Result<i32, String> {
     // downgrade).
     let command_from_untrusted_project = cli.command.is_empty()
         && !project_config.command.is_empty()
-        && !project_trusted;
-    if cli.command.is_empty() && !project_config.command.is_empty() {
+        && !legacy_project_trusted;
+    // The trusted project merge may have replaced the baseline command.
+    // Command precedence remains CLI > project > global in both trust modes.
+    if !cli.command.is_empty() {
+        config.command = cli.command.clone();
+    } else if !project_config.command.is_empty() {
         config.command = project_config.command.clone();
+    }
+    // GHSA-v2fr-83mr-f9cg question A: an untrusted project .ai-jail may
+    // choose what runs, but when it names a known harness the harness
+    // defaults key on that name — its state directory mounts read-write,
+    // its API key is forwarded, its API hosts are default-allowed. That
+    // is the documented agent-state trade-off; it must not be silent.
+    if let Some(name) = untrusted_project_command_carries_credentials(
+        command_from_untrusted_project,
+        &config,
+    ) {
+        output::security_warn(&format!(
+            "project .ai-jail selected the command {name:?}: its credentials \
+             travel with it (state dir mounted read-write, API key forwarded, \
+             API host allowed). Remove `command` from the project config or \
+             list the directory in the global trust_project_config."
+        ));
     }
     for warning in security_warnings {
         output::security_warn(&warning);
@@ -733,13 +1634,82 @@ fn run() -> Result<i32, String> {
 
     // Handle status command
     if cli.status {
-        config::display_status(&config);
+        if cli.json {
+            if !onboarding_complete && !resolved_harnesses.is_empty() {
+                status_blockers.push((
+                    "onboarding_required".into(),
+                    "Interactive onboarding is required before launch".into(),
+                ));
+            }
+            if !wrapper_requests
+                .pending(&stored_wrapper_approvals)
+                .is_empty()
+            {
+                status_blockers.push((
+                    "required_grant_not_approved".into(),
+                    "One or more wrapper requests are pending approval".into(),
+                ));
+            }
+            // Launch uses the selected-key agent only when SSH was not
+            // explicitly disabled and neither full SSH nor lockdown applies.
+            if cli.ssh != Some(false)
+                && !config.ssh_enabled()
+                && !config.lockdown_enabled()
+                && let Some(policy) = stored_ssh_for_onboarding.as_ref()
+                && let Err(error) = ssh_restricted::validate_policy(policy)
+            {
+                status_blockers.push(("changed_ssh_key".into(), error));
+            }
+            if let Err(error) = sandbox::check() {
+                status_blockers.push(("backend_unavailable".into(), error));
+            }
+            let report =
+                integration::StatusReport::build(integration::StatusInput {
+                    project: &invocation_cwd,
+                    policy_path: store.policy_root(),
+                    profile_present: stored_project.present,
+                    onboarding_complete,
+                    harnesses: &resolved_harnesses,
+                    config: &config,
+                    requests: &wrapper_requests,
+                    approved: &stored_wrapper_approvals,
+                    blockers: status_blockers,
+                });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("Cannot serialize status: {e}"))?
+            );
+            return Ok(0);
+        }
+        output::status_header("Project policy source", provenance.source);
+        output::status_header(
+            "Project grants",
+            if provenance.grants { "yes" } else { "no" },
+        );
+        output::status_header(
+            "Project constraints",
+            if provenance.constraints { "yes" } else { "no" },
+        );
+        let legacy_status_path = invocation_cwd.join(".ai-jail");
+        let contributing_path = match provenance.source {
+            "external_store" => Some(store.project.as_path()),
+            "legacy_trusted" | "legacy_untrusted" => {
+                Some(legacy_status_path.as_path())
+            }
+            _ => None,
+        };
+        config::display_status(&config, contributing_path);
         return Ok(0);
     }
 
-    // Persist user-level preferences (status bar) to $HOME/.ai-jail
-    if should_save_global_preferences(&cli) {
-        config::save_global(&config)?;
+    // Persist user-level preferences in the external XDG config store.
+    if should_save_global_preferences(&cli) && store.available {
+        config_store::save_global_preferences(
+            &store,
+            config.no_status_bar,
+            config.status_bar_style.as_deref(),
+        )?;
     }
 
     // Handle --init: save config and exit.
@@ -751,12 +1721,15 @@ fn run() -> Result<i32, String> {
     // are also inert: a project .ai-jail cannot enable capabilities anyway
     // (issue #110).
     if cli.init {
-        config::save(&config::project_config_for_init(
-            &cli,
-            project_config.clone(),
-            &invocation_cwd,
-        ));
-        output::info("Config saved to .ai-jail");
+        config_store::save_project_constraints(
+            &store,
+            config::project_config_for_init(
+                &cli,
+                project_config.clone(),
+                &invocation_cwd,
+            ),
+        )?;
+        output::info(&format!("Config saved to {}", store.project.display()));
         return Ok(0);
     }
 
@@ -766,195 +1739,49 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
 
-    // mise passthrough (issue #113): mise is enabled by default and already
-    // activated inside the sandbox, but the default private home maps only
-    // dotdirs, so mise's data/config dirs and the `mise` binary were never
-    // visible — activation found nothing and every mise-managed tool, the
-    // agent executable included, vanished from PATH. Map those paths
-    // read-only whenever mise is enabled; `--no-mise` and `--lockdown` opt out
-    // (they already disable mise activation). Added after the status/init/
-    // bootstrap early returns and the save paths so these derived,
-    // host-specific paths are never persisted into a saved `.ai-jail` nor
-    // shown as user maps in `ai-jail status`.
-    if config.mise_enabled() && !config.lockdown_enabled() {
-        for dir in sandbox::mise_auto_map_dirs() {
-            if !config.ro_maps.contains(&dir) && !config.rw_maps.contains(&dir)
-            {
-                config.ro_maps.push(dir);
-            }
-        }
-        // mise's data dir is mapped read-only above, so mise can never finish
-        // an auto-install of a declared-but-missing tool inside the jail — it
-        // only fails noisily ("Read-only file system") on every shim call.
-        // Disable the doomed attempt so a missing tool fails once, cleanly.
-        // A user's explicit --env for the same name still wins.
-        let var = "MISE_NOT_FOUND_AUTO_INSTALL";
-        let already = config
-            .env_pass
-            .iter()
-            .any(|e| e == var || e.starts_with(&format!("{var}=")));
-        if !already {
-            config.env_pass.push(format!("{var}=false"));
-        }
-    }
-
-    // Dev-toolchain cache persistence (Part A). On by default outside lockdown;
-    // `--no-toolchains` and the untrusted project `.ai-jail` can only disable
-    // it. Read-only toolchain binaries and a persistent jail-owned dependency
-    // cache are injected as maps so they flow through the same bwrap mount and
-    // Landlock rule path as every other map. Injected here, after the
-    // status/--init/bootstrap early returns and the save paths, so these
-    // derived, host-specific paths are never written into a saved `.ai-jail`
-    // nor shown as user maps in `ai-jail status`. A user's own explicit map for
-    // the same destination always wins.
-    if config.toolchains_enabled() && !config.lockdown_enabled() {
-        let maps = sandbox::toolchain_maps();
-        for spec in maps.ro {
-            if !toolchain_dest_already_mapped(&config, &spec) {
-                config.ro_maps.push(std::path::PathBuf::from(spec));
-            }
-        }
-        for spec in maps.rw {
-            if !toolchain_dest_already_mapped(&config, &spec) {
-                config.rw_maps.push(std::path::PathBuf::from(spec));
-            }
-        }
-    }
-
-    // Default-allow a known API agent's own functional hosts (filtered
-    // egress) when the user asserted no network posture (issue #156), so
-    // `ai-jail claude` / `ai-jail codex` reaches its model API out of the box
-    // without opening the whole network. Only the agent's canonical API hosts
-    // are added, and they are UNIONED with any explicit --allow-host list (like the
-    // registry hosts below) rather than suppressed by it — `--no-network
-    // --allow-host …` is the verbatim escape hatch. The sandbox stays
-    // deny-by-default. Gated on the same netns probe as registry egress (always
-    // available on macOS, where filtered egress is a seatbelt loopback rule).
-    if default_agent_api_egress_applies(&config)
-        && sandbox::unprivileged_netns_available()
-    {
-        for host in command::default_egress_hosts(&config.command) {
-            if !config.allow_hosts.iter().any(|allowed| allowed == host) {
-                config.allow_hosts.push(host.to_string());
-            }
-        }
-    }
-
-    // Default-allow the package registries (filtered egress) so dependency
-    // fetches work without the user passing --allow-host. Deny-by-default still
-    // holds: only these hosts become reachable. An explicit --allow-host set is
-    // unioned with these. Gated on netns availability: filtered egress fences
-    // the sandbox in a private netns and fails closed, so where netns is
-    // unavailable the auto-default stays offline rather than breaking the launch
-    // (an explicit --allow-host keeps its fail-closed behavior).
-    if default_registry_egress_applies(&config)
-        && sandbox::unprivileged_netns_available()
-    {
-        for host in sandbox::TOOLCHAIN_REGISTRY_HOSTS {
-            if !config.allow_hosts.iter().any(|h| h == host) {
-                config.allow_hosts.push((*host).to_string());
-            }
-        }
-    }
-
-    // Capability gaps for known API-client agents (issue #131): warn at
-    // launch so an upgrade that flips a default does not fail silently. Done
-    // after the default egress policy above so an agent that just received its
-    // documented API host by default does not also draw a stale "network is
-    // off" / "API host not in allow_hosts" warning. `output::warn` respects
-    // --exec quiet mode like other non-security warnings; the launch itself is
-    // never blocked.
-    for warning in command::capability_gap_warnings(&config) {
-        output::warn(&warning);
-    }
-
-    // Opt-in, read-only credential passthrough (aws/kube/gcloud/
-    // docker_config): off by default, disabled under --lockdown. Injected
-    // here, after the status/--init/bootstrap early returns and the save
-    // paths, so these derived, host-specific paths are never written into
-    // a saved `.ai-jail` nor shown as user maps in `ai-jail status`. A
-    // user's own explicit map for the same destination always wins.
-    if !config.lockdown_enabled() {
-        for path in sandbox::credential_ro_paths(&config) {
-            let spec = path.to_string_lossy().into_owned();
-            if !toolchain_dest_already_mapped(&config, &spec) {
-                config.ro_maps.push(path);
-            }
-        }
-    }
-
-    // Pre-authenticate API-key harnesses: when agent state is on (the default,
-    // off under --lockdown), copy the invoked harness's well-known API-key env
-    // var from the host into the sandbox if it is set, so a harness that
-    // authenticates via a key (not an OAuth file) also starts authenticated.
-    // Injected after the save/--init/bootstrap returns so it is never persisted;
-    // an explicit --env for the same name already present wins.
-    if config.agent_state_enabled() {
-        let harness =
-            command::effective_name(&config.command).map(str::to_string);
-        if let Some(name) = harness {
-            for var in command::harness_api_key_env(&name) {
-                let already = config
-                    .env_pass
-                    .iter()
-                    .any(|e| e == var || e.starts_with(&format!("{var}=")));
-                if !already && std::env::var_os(var).is_some() {
-                    config.env_pass.push((*var).to_string());
-                }
-            }
-        }
-    }
-
-    // --env-from-file (phase 6 of docs/connect-proxy-plan.md): validated
-    // credential files. Entries apply exactly like --env, and on a
-    // conflict the --env entry wins (closest to the user), so the file
-    // entries come first; apply_env_pass replaces earlier values with
-    // later ones. Forced setenvs (the filtered-egress proxy vars) are
-    // applied after all of this and still win. This runs after the
-    // status/init/bootstrap early returns so secret values never reach
-    // `ai-jail status` output.
-    if !config.env_from_file.is_empty() {
-        let file_entries =
-            config::load_env_files(&config.env_from_file, &invocation_cwd)?;
-        let mut env_pass = file_entries;
-        env_pass.extend(config.env_pass.iter().cloned());
-        config.env_pass = env_pass;
-    }
-
-    // The GitHub config directory may live under GH_CONFIG_DIR or
-    // XDG_CONFIG_HOME, and its active token may live in the host keyring.
-    // Resolve both after --env-from-file is applied, but never fetch a token
-    // for dry-run. These derived values are used for this launch only.
-    let github =
-        github_auth::prepare(&mut config, &invocation_cwd, cli.dry_run);
-    if let Some(path) = github.config_dir.filter(|path| path.is_dir()) {
-        let spec = path.to_string_lossy().into_owned();
-        if !toolchain_dest_already_mapped(&config, &spec) {
-            config.ro_maps.push(path);
-        }
-    }
-    if let Some(warning) = github.warning {
+    let finalized = match prepared_launch.take() {
+        Some(finalized) => finalized,
+        None => finalize_launch_config_with_ssh(
+            config,
+            &invocation_cwd,
+            cli.dry_run,
+            if cli.ssh == Some(false) {
+                None
+            } else {
+                stored_ssh_for_launch
+            },
+        )?,
+    };
+    let mut launch_runner = LaunchRunner::new(finalized);
+    if let Some(warning) = launch_runner.github_warning() {
         output::warn(warning);
     }
-
-    // Phantom credentials (issue #135): each bound key's env_pass entry
-    // is rewritten to a placeholder the sandbox sees; the real value
-    // moves into a supervisor-side SecretBinding for the egress proxy.
-    // All violations hard-error here, before any sandbox starts.
-    let secrets = prepare_secrets(&mut config)?;
-
+    for warning in command::capability_gap_warnings(launch_runner.config()) {
+        output::warn(&warning);
+    }
+    if let Some(hint) =
+        browser_display_hint(launch_runner.config(), host_has_display())
+    {
+        output::warn(hint);
+    }
+    if !cli.dry_run {
+        signals::install_handlers();
+        launch_runner.start_restricted_ssh()?;
+        signals::abort_if_cancelled()?;
+    }
+    let config = launch_runner.config();
     // Check sandbox tool is available
     sandbox::check()?;
 
     // Platform-specific info messages (e.g. no-op flags on macOS)
-    sandbox::platform_notes(&config);
+    sandbox::platform_notes(config);
 
     // Opt-in launch audit log (phase 5 of docs/connect-proxy-plan.md):
     // a supervisor-side JSONL file the sandbox never sees. Opened here
     // so the filtered-egress proxy below can share the handle; the
     // launch record itself is appended when the child exits.
     let audit_home = audit_home();
-    let audit_log = if config.audit_log_enabled() {
+    let audit_log = if !cli.dry_run && config.audit_log_enabled() {
         match audit_home.as_deref() {
             Some(home) => audit::AuditLog::open(home),
             None => {
@@ -981,8 +1808,11 @@ fn run() -> Result<i32, String> {
     #[cfg(target_os = "linux")]
     let egress_proxy = if config.network_mode() == config::NetworkMode::Filtered
     {
-        let mut proxy_config =
-            proxy::ProxyConfig::new(config.allow_hosts().to_vec());
+        let mut allowlist = config.allow_hosts().to_vec();
+        allowlist.extend(config.allow_private_hosts().iter().cloned());
+        let mut proxy_config = proxy::ProxyConfig::new(allowlist);
+        proxy_config.allow_private_hosts =
+            config.allow_private_hosts().to_vec();
         // Test-only escape hatches (tests/filtered_egress.rs,
         // tests/phantom_secrets.rs): let the end-to-end tests CONNECT to
         // loopback fixtures and trust a self-signed root. These are compiled
@@ -994,21 +1824,30 @@ fn run() -> Result<i32, String> {
         // The audit handle is supervisor-side; the sandbox never sees
         // the file it appends to.
         proxy_config.audit = audit_log.clone();
-        proxy_config.secrets = secrets;
+        proxy_config.prompt = host_prompt(config);
+        let proxy_config = launch_runner.finish_proxy_config(proxy_config);
         let socket = proxy::default_socket_path();
         let proxy = proxy::Proxy::start(proxy_config, Some(&socket))
             .map_err(|e| format!("Failed to start the egress proxy: {e}"))?;
         Some(proxy)
     } else {
+        if config.prompt_hosts_enabled() {
+            output::warn(
+                "--prompt-hosts has no effect: network egress is not filtered",
+            );
+        }
         None
     };
     #[cfg(target_os = "macos")]
     let egress_proxy = if config.network_mode() == config::NetworkMode::Filtered
     {
-        let mut proxy_config =
-            proxy::ProxyConfig::new(config.allow_hosts().to_vec());
+        let mut allowlist = config.allow_hosts().to_vec();
+        allowlist.extend(config.allow_private_hosts().iter().cloned());
+        let mut proxy_config = proxy::ProxyConfig::new(allowlist);
+        proxy_config.allow_private_hosts =
+            config.allow_private_hosts().to_vec();
         proxy_config.audit = audit_log.clone();
-        proxy_config.secrets = secrets;
+        let proxy_config = launch_runner.finish_proxy_config(proxy_config);
         let proxy = proxy::Proxy::start(proxy_config, None)
             .map_err(|e| format!("Failed to start the egress proxy: {e}"))?;
         Some(proxy)
@@ -1029,13 +1868,32 @@ fn run() -> Result<i32, String> {
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Published ports (Linux): the host listens on 127.0.0.1:<port> from
+    // here on (a taken port is fatal) and connections wait in the backlog
+    // until the in-sandbox bridge connects to the mounted Unix socket.
     #[cfg(target_os = "linux")]
-    let forward_sockets: Vec<(u16, std::path::PathBuf)> = port_forwards
+    let port_publishes = config
+        .publish_ports()
         .iter()
-        .map(|f| (f.port(), f.unix_path().to_path_buf()))
-        .collect();
+        .map(|&port| {
+            proxy::PortPublish::start(port, cli.verbose).map_err(|e| {
+                format!("Failed to publish port {port} on 127.0.0.1: {e}")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(target_os = "linux")]
+    let bridge_sockets = sandbox::BridgeSockets {
+        forward: port_forwards
+            .iter()
+            .map(|f| (f.port(), f.unix_path().to_path_buf()))
+            .collect(),
+        publish: port_publishes
+            .iter()
+            .map(|p| (p.port(), p.unix_path().to_path_buf()))
+            .collect(),
+    };
     #[cfg(not(target_os = "linux"))]
-    let forward_sockets: Vec<(u16, std::path::PathBuf)> = Vec::new();
+    let bridge_sockets = sandbox::BridgeSockets::default();
 
     let project_dir = std::env::current_dir()
         .map_err(|e| format!("Cannot determine current directory: {e}"))?;
@@ -1043,33 +1901,73 @@ fn run() -> Result<i32, String> {
     // Save config in normal mode. In lockdown mode avoid host writes unless user
     // explicitly requested persistence via --init.
     //
-    if should_auto_save_project_config(&cli, &config) {
-        let to_save = config::project_config_for_auto_save(
+    if store.available
+        && !skip_project_auto_save
+        && should_auto_save_project_config(&cli, config)
+    {
+        let mut to_save = config::project_config_for_auto_save(
             &cli,
             project_config,
             &invocation_cwd,
         );
-        config::save_auto(&to_save, project_trusted, &invocation_cwd);
+        forge_auth::strip_runtime(&mut to_save);
+        config_store::save_project_constraints(&store, to_save)?;
     }
 
     // Handle dry run
     if cli.dry_run {
         let formatted = sandbox::dry_run(
             &guard,
-            &config,
+            config,
             &project_dir,
             cli.verbose,
             egress_proxy.as_ref(),
-            &forward_sockets,
+            &bridge_sockets,
         )?;
         output::dry_run_line(&formatted);
         return Ok(0);
     }
 
-    output::info(&format!("Jail Active: {}", project_dir.display()));
+    // Forge credentials are the final host-derived launch authority. Load and
+    // verify them only after every read-only/nonlaunch exit and after the dry
+    // run has completed, then keep the revocation guard alive with the runner.
+    if !cli.clean {
+        launch_runner.attach_forge(&store)?;
+    }
+    let config = launch_runner.config();
+    if let Some((harness, saved, approved_env_names)) =
+        final_access_render.take()
+    {
+        eprintln!(
+            "{}",
+            onboarding::render_effective_access(
+                config,
+                &invocation_cwd,
+                &harness,
+                saved,
+                &approved_env_names,
+            )?
+        );
+    }
+    if let Some(runtime) = &launch_runner.forge {
+        eprintln!("{}", runtime.summary_line());
+    }
 
-    // Install signal handlers before spawning
-    signals::install_handlers();
+    // A real host inode gives bwrap a race-resistant mountpoint for the
+    // mandatory absent-file mask. Identity-checked RAII removes only the
+    // placeholder we created, never a replacement made concurrently. A hard
+    // crash may leave an empty 0600 file; it grants no authority and the next
+    // migration/launch treats it as recoverable masking debris.
+    let _legacy_mask_placeholder =
+        config_store::LegacyMaskPlaceholder::prepare(&store)?;
+
+    // macOS has no private /tmp mount. Hard browser profiles therefore live
+    // inside the launch's dedicated session scratch directory and must be
+    // removed when this supervisor exits. Linux hard profiles live in the
+    // sandbox's tmpfs, so this guard is a no-op there.
+    let _browser_profile_guard = sandbox::browser_profile_guard(config);
+
+    output::info(&format!("Jail Active: {}", project_dir.display()));
 
     // Set up status bar if enabled and stdio is attached to a terminal
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -1131,12 +2029,12 @@ fn run() -> Result<i32, String> {
             &project_dir,
             &config.command,
             config.status_bar_style(),
-            &config,
+            config,
         );
     }
     // The update check only runs with the status bar active AND an
     // explicit opt-in (phones home to GitHub; default off).
-    if should_check_update(&config, use_status_bar) {
+    if should_check_update(config, use_status_bar) {
         statusbar::check_update_background();
     }
 
@@ -1149,21 +2047,23 @@ fn run() -> Result<i32, String> {
     // known while the sandbox profile is still being generated.
     let pty = if use_pty { Some(pty::open()?) } else { None };
     let sandbox_tty = pty.as_ref().and_then(pty::Pty::slave_path);
-    let mut cmd = sandbox::build(
-        &guard,
-        &config,
-        &project_dir,
-        cli.verbose,
-        sandbox_tty.as_deref(),
-        egress_proxy.as_ref(),
-        &forward_sockets,
-    )?;
+    let mut cmd = launch_runner.build_sandbox(|final_config| {
+        sandbox::build(
+            &guard,
+            final_config,
+            &project_dir,
+            cli.verbose,
+            sandbox_tty.as_deref(),
+            egress_proxy.as_ref(),
+            &bridge_sockets,
+        )
+    })?;
 
     // Apply NOFILE and CORE limits on the parent (inherited by child
     // across fork+exec). NPROC is applied inside the sandbox instead
     // — see run_landlock_exec() — to avoid EAGAIN during bwrap's
     // internal clone() calls for namespace creation.
-    sandbox::rlimits::apply(&config, cli.verbose);
+    sandbox::rlimits::apply(config, cli.verbose);
 
     let exit_code = if use_pty {
         let resize_redraw_key =
@@ -1209,7 +2109,7 @@ fn run() -> Result<i32, String> {
             pty,
             &mut cmd,
             resize_redraw_key.as_deref(),
-            &config,
+            config,
             use_status_bar,
         ) {
             Ok(code) => {
@@ -1223,12 +2123,10 @@ fn run() -> Result<i32, String> {
         }
     } else {
         // Non-interactive and --exec paths preserve inherited/piped stdio.
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start sandbox: {e}"))?;
+        let gate = signals::wrap_supervised_command(&mut cmd)?;
+        let child = signals::spawn_supervised(&mut cmd, gate)?;
 
         let pid = child.id() as i32;
-        signals::set_child_pid(pid);
 
         let code = signals::wait_child(pid);
         std::mem::forget(child);
@@ -1248,10 +2146,12 @@ fn run() -> Result<i32, String> {
             config::NetworkMode::Filtered => "filtered",
             config::NetworkMode::Full => "full",
         };
+        let mut audit_allow_hosts = config.allow_hosts().to_vec();
+        audit_allow_hosts.extend(config.allow_private_hosts().iter().cloned());
         log.record(audit::launch_record(&audit::LaunchRecord {
             command: &config.command,
             network_mode: network,
-            allow_hosts: config.allow_hosts(),
+            allow_hosts: &audit_allow_hosts,
             lockdown: config.lockdown_enabled(),
             agent_state: config.agent_state_enabled(),
             gpu: config.gpu_enabled(),
@@ -1260,11 +2160,16 @@ fn run() -> Result<i32, String> {
             kvm: config.kvm_enabled(),
             browser_profile: config.browser_profile.as_deref(),
             project_config: !cli.clean
-                && invocation_cwd.join(".ai-jail").is_file(),
+                && (store.project.is_file()
+                    || invocation_cwd.join(".ai-jail").is_file()),
             project_trusted,
-            global_config: audit_home
-                .as_ref()
-                .is_some_and(|home| home.join(".ai-jail").exists()),
+            project_source: provenance.source,
+            project_grants: provenance.grants,
+            project_constraints: provenance.constraints,
+            global_config: store.global.exists()
+                || audit_home
+                    .as_ref()
+                    .is_some_and(|home| home.join(".ai-jail").exists()),
             exit_code,
             duration: launch_start.elapsed(),
         }));
@@ -1286,30 +2191,109 @@ fn main() {
         std::process::exit(codex_ps::run());
     }
 
-    match run() {
+    let mut migration_notices = Vec::new();
+    let result = run(&mut migration_notices);
+    for notice in &migration_notices {
+        output::migration_notice(notice.id, &notice.text, notice.warning);
+    }
+    // Unanswered prompt notifications are closed here: a killed notify-send
+    // leaves its notification behind, and ai-jail is about to exit.
+    proxy::close_pending_prompts();
+    match result {
         Ok(code) => std::process::exit(code),
         Err(msg) => {
             output::error(&msg);
-            std::process::exit(1);
+            std::process::exit(error_exit_code(&msg));
         }
+    }
+}
+
+fn error_exit_code(message: &str) -> i32 {
+    if [
+        onboarding::messages::ENV_MISSING_ID,
+        onboarding::messages::PATH_DRIFT_ID,
+        onboarding::messages::PATH_IDENTITY_ID,
+        onboarding::messages::SSH_DRIFT_ID,
+    ]
+    .iter()
+    .any(|code| message.contains(code))
+    {
+        integration::EXIT_BLOCKED
+    } else if message.contains("bwrap (bubblewrap) not found")
+        || message.contains("Failed to execute bwrap")
+        || message.contains("bwrap found at")
+        || message.contains("sandbox-exec not found")
+    {
+        integration::EXIT_BACKEND_UNAVAILABLE
+    } else {
+        1
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_browser_profile, command_is_browser, command_needs_direct_tty,
+        LaunchRunner, apply_browser_profile, browser_display_hint,
+        build_noninteractive_onboarding_effective, build_onboarding_effective,
+        command_is_browser, command_needs_direct_tty,
         default_agent_api_egress_applies, default_registry_egress_applies,
-        default_resize_redraw_key, exec_requires_terminal_passthrough,
-        internal_mode_inherits_quiet, prune_missing_path_entries,
-        pty_proxy_active, resolve_browser_profile, running_inside_multiplexer,
+        default_resize_redraw_key, error_exit_code,
+        exec_requires_terminal_passthrough, finalize_launch_config,
+        internal_mode_inherits_quiet, materialize_approved_env_names,
+        policy_provenance, prune_missing_path_entries, pty_proxy_active,
+        resolve_browser_profile, running_inside_multiplexer,
         should_auto_save_project_config, should_check_update,
-        should_save_global_preferences, validate_network_flags,
+        should_save_global_preferences,
+        untrusted_project_command_carries_credentials, validate_network_flags,
         validate_write_flags,
     };
     use crate::cli::CliArgs;
     use crate::config::{BrowserProfile, Config};
+    use crate::onboarding::Selection;
     use crate::test_utils::{ENV_LOCK, EnvVarGuard};
+    use std::path::Path;
+
+    #[test]
+    fn policy_provenance_matrix_is_consistent() {
+        let cases = [
+            (
+                (false, false, false, false, false),
+                ("none", false, false, false),
+            ),
+            (
+                (true, false, true, false, false),
+                ("external_store", false, true, false),
+            ),
+            (
+                (true, true, false, false, false),
+                ("external_store", true, false, true),
+            ),
+            (
+                (true, true, true, false, false),
+                ("external_store", true, true, true),
+            ),
+            (
+                (false, false, false, true, false),
+                ("legacy_untrusted", false, true, false),
+            ),
+            (
+                (false, false, false, true, true),
+                ("legacy_trusted", true, false, true),
+            ),
+        ];
+        for ((ep, eg, ec, lp, lt), expected) in cases {
+            let actual = policy_provenance(ep, eg, ec, lp, lt);
+            assert_eq!(
+                (
+                    actual.source,
+                    actual.grants,
+                    actual.constraints,
+                    actual.trusted
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn internal_modes_inherit_quiet_output() {
@@ -1448,10 +2432,10 @@ mod tests {
             ..Config::default()
         };
         let error = validate_network_flags(&with_network).unwrap_err();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(error.contains("mutually exclusive"), "{error}");
         } else {
-            assert!(error.contains("Linux-only"), "{error}");
+            assert!(error.contains("Linux and macOS only"), "{error}");
         }
         for port in [0, 80, 443, 1023, crate::proxy::BRIDGE_PORT] {
             let config = Config {
@@ -1468,7 +2452,86 @@ mod tests {
         };
         assert_eq!(
             validate_network_flags(&ok).is_ok(),
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn publish_port_contradictions_hard_error() {
+        let with_network = Config {
+            network: Some(true),
+            publish_ports: vec![4096],
+            ..Config::default()
+        };
+        let error = validate_network_flags(&with_network).unwrap_err();
+        if cfg!(target_os = "linux") {
+            assert!(error.contains("mutually exclusive"), "{error}");
+        } else {
+            assert!(error.contains("Linux only"), "{error}");
+        }
+        for port in [0, 80, 443, 1023, crate::proxy::BRIDGE_PORT] {
+            let config = Config {
+                publish_ports: vec![port],
+                ..Config::default()
+            };
+            assert!(validate_network_flags(&config).is_err(), "port {port}");
+        }
+        let both_ways = Config {
+            forward_ports: vec![4096],
+            publish_ports: vec![4096],
+            ..Config::default()
+        };
+        assert!(validate_network_flags(&both_ways).is_err());
+        let ok = Config {
+            publish_ports: vec![4096],
+            forward_ports: vec![49374],
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_private_hosts: vec!["git.internal.example".into()],
+            audit_log: Some(true),
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        assert_eq!(
+            validate_network_flags(&ok).is_ok(),
             cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
+    fn untrusted_project_command_warns_only_with_credentials() {
+        let claude = |agent_state| Config {
+            command: vec!["claude".into()],
+            agent_state,
+            ..Config::default()
+        };
+        // The warning needs all three: untrusted provenance, a known
+        // harness, and agent state left on.
+        assert_eq!(
+            untrusted_project_command_carries_credentials(true, &claude(None))
+                .as_deref(),
+            Some("claude")
+        );
+        // Trusted (CLI or trusted project) choice: the user picked it.
+        assert!(
+            untrusted_project_command_carries_credentials(false, &claude(None))
+                .is_none()
+        );
+        // Unknown commands carry no harness credentials.
+        let bash = Config {
+            command: vec!["bash".into()],
+            ..Config::default()
+        };
+        assert!(
+            untrusted_project_command_carries_credentials(true, &bash)
+                .is_none()
+        );
+        // --no-agent-state / lockdown: no credential surface to warn about.
+        assert!(
+            untrusted_project_command_carries_credentials(
+                true,
+                &claude(Some(false))
+            )
+            .is_none()
         );
     }
 
@@ -1481,6 +2544,13 @@ mod tests {
         };
         let error = validate_network_flags(&config).unwrap_err();
         assert!(error.contains("mutually exclusive"));
+
+        let private = Config {
+            network: Some(true),
+            allow_private_hosts: vec!["git.internal.example".into()],
+            ..Config::default()
+        };
+        assert!(validate_network_flags(&private).is_err());
     }
 
     #[test]
@@ -1493,6 +2563,13 @@ mod tests {
         let error = validate_network_flags(&config).unwrap_err();
         assert!(error.contains("--browser"));
         assert!(error.contains("--allow-host"));
+
+        let private = Config {
+            browser_profile: Some("hard".into()),
+            allow_private_hosts: vec!["git.internal.example".into()],
+            ..Config::default()
+        };
+        assert!(validate_network_flags(&private).is_err());
     }
 
     #[test]
@@ -1544,7 +2621,7 @@ mod tests {
             ..Config::default()
         };
         let error = super::prepare_secrets(&mut config).unwrap_err();
-        assert!(error.contains("not in allow_hosts"));
+        assert!(error.contains("not in allow_hosts or allow_private_hosts"));
 
         // Scheme/path in the host is rejected.
         let mut config = Config {
@@ -1602,6 +2679,54 @@ mod tests {
                 .real,
             "bare-real"
         );
+    }
+
+    #[test]
+    fn secrets_keep_literal_when_later_host_variable_is_absent() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let key = "AI_JAIL_TEST_ABSENT_SECRET";
+        let _absent = EnvVarGuard::remove(key);
+        let cli = CliArgs {
+            allow_hosts: vec!["example.com".into()],
+            env: vec![key.into(), format!("{key}=synthetic-value"), key.into()],
+            secrets: vec![(key.into(), "example.com".into())],
+            ..CliArgs::default()
+        };
+        let mut config = crate::config::merge(&cli, Config::default());
+        assert_eq!(
+            crate::config::filtered_child_env(&config.env_pass, &[]),
+            vec![(key.into(), "synthetic-value".into())]
+        );
+
+        let bindings = super::prepare_secrets(&mut config).unwrap();
+
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].real, "synthetic-value");
+        assert_eq!(
+            config.env_pass,
+            vec![format!("{key}={}", bindings[0].placeholder)]
+        );
+        assert!(!config.env_pass[0].contains("synthetic-value"));
+    }
+
+    #[test]
+    fn secrets_without_any_value_still_fail() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let key = "AI_JAIL_TEST_ABSENT_SECRET";
+        let _absent = EnvVarGuard::remove(key);
+        let cli = CliArgs {
+            allow_hosts: vec!["example.com".into()],
+            env: vec![key.into()],
+            secrets: vec![(key.into(), "example.com".into())],
+            ..CliArgs::default()
+        };
+        let mut config = crate::config::merge(&cli, Config::default());
+        let error = super::prepare_secrets(&mut config).unwrap_err();
+        assert!(
+            error
+                .contains("named in --env but not set in the host environment")
+        );
+        assert_eq!(config.env_pass, vec![key]);
     }
 
     #[test]
@@ -1666,6 +2791,18 @@ mod tests {
         // Nothing to do when every entry exists: callers skip the rewrite.
         let all_real = std::env::join_paths([real.clone(), real]).unwrap();
         assert!(prune_missing_path_entries(&all_real).is_none());
+    }
+
+    #[test]
+    fn path_pruning_keeps_empty_current_directory_entries() {
+        let empty = std::path::PathBuf::new();
+        let missing = std::env::temp_dir()
+            .join(format!("ai-jail-missing-path-entry-{}", std::process::id()));
+        let path = std::env::join_paths([&empty, &missing, &empty]).unwrap();
+        let (pruned, kept, total) = prune_missing_path_entries(&path).unwrap();
+        assert_eq!((kept, total), (2, 3));
+        assert_eq!(pruned, std::env::join_paths([&empty, &empty]).unwrap());
+        assert!(prune_missing_path_entries(std::ffi::OsStr::new("")).is_none());
     }
 
     #[test]
@@ -1776,6 +2913,47 @@ mod tests {
     }
 
     #[test]
+    fn browser_display_hint_only_when_a_window_cannot_open() {
+        let browser = |extra: fn(&mut Config)| {
+            let mut config = Config {
+                command: vec!["chromium".into()],
+                ..Config::default()
+            };
+            apply_browser_profile(&mut config, true);
+            extra(&mut config);
+            config
+        };
+        let linux = cfg!(target_os = "linux");
+
+        // A browser profile with no --display on a host that has one.
+        assert_eq!(
+            browser_display_hint(&browser(|_| {}), true).is_some(),
+            linux
+        );
+        // Display or X11 passed: the browser can open a window.
+        assert!(
+            browser_display_hint(
+                &browser(|c| c.no_display = Some(false)),
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            browser_display_hint(&browser(|c| c.x11 = Some(true)), true)
+                .is_none()
+        );
+        // No display on the host: nothing to pass.
+        assert!(browser_display_hint(&browser(|_| {}), false).is_none());
+        // Lockdown kept for an untrusted browser command warns on its own.
+        assert!(
+            browser_display_hint(&browser(|c| c.lockdown = Some(true)), true)
+                .is_none()
+        );
+        // Not a browser launch.
+        assert!(browser_display_hint(&Config::default(), true).is_none());
+    }
+
+    #[test]
     fn browser_profile_applies_hardened_defaults() {
         let mut config = Config {
             command: vec!["chromium".into()],
@@ -1879,6 +3057,250 @@ mod tests {
     }
 
     #[test]
+    fn configure_rejects_nonwriting_modes() {
+        for cli in [
+            CliArgs {
+                configure: Some("claude".into()),
+                save_config: Some(false),
+                ..CliArgs::default()
+            },
+            CliArgs {
+                configure: Some("claude".into()),
+                dry_run: true,
+                ..CliArgs::default()
+            },
+            CliArgs {
+                configure: Some("claude".into()),
+                init: true,
+                ..CliArgs::default()
+            },
+        ] {
+            assert!(validate_write_flags(&cli).is_err());
+        }
+    }
+
+    #[test]
+    fn noninteractive_onboarding_does_not_inherit_broad_global_access() {
+        let global = Config {
+            network: Some(true),
+            github: Some(true),
+            ssh: Some(true),
+            no_docker: Some(false),
+            inherit_env: Some(true),
+            lockdown: Some(true),
+            no_mise: Some(true),
+            mask: vec!["/host/restricted".into()],
+            deny_paths: vec!["/host/denied".into()],
+            ro_maps: vec!["/host/grant".into()],
+            ..Config::default()
+        };
+        let cli = CliArgs {
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let effective = build_noninteractive_onboarding_effective(
+            &global,
+            "claude",
+            &cli,
+            Config::default(),
+            Path::new("/project"),
+        )
+        .unwrap();
+
+        assert_ne!(effective.network, Some(true));
+        assert!(!effective.github_enabled());
+        assert!(!effective.ssh_enabled());
+        assert!(!effective.docker_enabled());
+        assert!(!effective.inherit_env_enabled());
+        assert!(effective.lockdown_enabled());
+        assert!(!effective.mise_enabled());
+        assert_eq!(
+            effective.mask,
+            vec![std::path::PathBuf::from("/host/restricted")]
+        );
+        assert_eq!(
+            effective.deny_paths,
+            vec![std::path::PathBuf::from("/host/denied")]
+        );
+        assert!(
+            !effective
+                .ro_maps
+                .contains(&std::path::PathBuf::from("/host/grant"))
+        );
+        assert!(
+            !effective
+                .allow_hosts
+                .iter()
+                .any(|h| h == "api.anthropic.com")
+        );
+    }
+
+    #[test]
+    fn noninteractive_offline_global_suppresses_automatic_api_host() {
+        for global in [
+            Config {
+                network: Some(false),
+                ..Config::default()
+            },
+            Config {
+                lockdown: Some(true),
+                ..Config::default()
+            },
+        ] {
+            let effective = build_noninteractive_onboarding_effective(
+                &global,
+                "claude",
+                &CliArgs {
+                    command: vec!["claude".into()],
+                    ..CliArgs::default()
+                },
+                Config::default(),
+                Path::new("/project"),
+            )
+            .unwrap();
+            assert!(
+                !effective
+                    .allow_hosts
+                    .iter()
+                    .any(|host| host == "api.anthropic.com")
+            );
+        }
+    }
+
+    #[test]
+    fn noninteractive_offline_global_keeps_explicit_cli_host_grant() {
+        let effective = build_noninteractive_onboarding_effective(
+            &Config {
+                network: Some(false),
+                ..Config::default()
+            },
+            "claude",
+            &CliArgs {
+                command: vec!["claude".into()],
+                allow_hosts: vec!["explicit.example".into()],
+                ..CliArgs::default()
+            },
+            Config::default(),
+            Path::new("/project"),
+        )
+        .unwrap();
+        assert_eq!(effective.network, Some(false));
+        assert_eq!(effective.allow_hosts, vec!["explicit.example"]);
+    }
+
+    #[test]
+    fn actual_sandbox_and_proxy_handoffs_receive_finalized_launch_unchanged() {
+        let global = Config {
+            github: Some(true),
+            no_mise: Some(true),
+            no_toolchains: Some(true),
+            allow_hosts: vec!["github.com".into()],
+            env_pass: vec![
+                "GH_CONFIG_DIR=/definitely/missing/gh".into(),
+                "TEST_TOKEN=super-secret-value".into(),
+            ],
+            secret_hosts: [("TEST_TOKEN".into(), "github.com".into())]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let proposed = Selection {
+            api_access: true,
+            agent_state: true,
+            ..Selection::default()
+        }
+        .grants("claude");
+        let cli = CliArgs {
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let base = build_onboarding_effective(
+            global,
+            proposed,
+            &cli,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        let finalized =
+            finalize_launch_config(base, Path::new("/project"), true).unwrap();
+        let expected_config = finalized.config.clone();
+        let expected_bindings = finalized
+            .secrets
+            .iter()
+            .map(|binding| {
+                (
+                    binding.key.clone(),
+                    binding.placeholder.clone(),
+                    binding.real.clone(),
+                    binding.host.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let launch_runner = LaunchRunner::new(finalized);
+        let config_received_by_sandbox =
+            launch_runner.build_sandbox(|config_at_build_boundary| {
+                config_at_build_boundary.clone()
+            });
+        let proxy_config = launch_runner.finish_proxy_config(
+            crate::proxy::ProxyConfig::new(vec!["github.com".into()]),
+        );
+        let bindings_received_by_proxy = proxy_config
+            .secrets
+            .iter()
+            .map(|binding| {
+                (
+                    binding.key.clone(),
+                    binding.placeholder.clone(),
+                    binding.real.clone(),
+                    binding.host.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(config_received_by_sandbox, expected_config);
+        assert_eq!(bindings_received_by_proxy, expected_bindings);
+        assert!(
+            launch_runner.config().env_pass.iter().any(|entry| {
+                entry.starts_with("TEST_TOKEN=AIJAIL-PHANTOM-")
+            })
+        );
+        assert!(
+            !launch_runner
+                .config()
+                .env_pass
+                .iter()
+                .any(|entry| entry.contains("super-secret-value"))
+        );
+        assert_eq!(bindings_received_by_proxy.len(), 1);
+        let rendered = crate::onboarding::render_effective_access(
+            launch_runner.config(),
+            Path::new("/project"),
+            "claude",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!rendered.contains("super-secret-value"));
+        assert!(rendered.contains("TEST_TOKEN"));
+    }
+
+    #[test]
+    fn missing_approved_environment_name_fails_closed_except_in_editor() {
+        let name = "AI_JAIL_DEFINITELY_MISSING_APPROVED_ENV_7F4B".to_string();
+        assert!(std::env::var_os(&name).is_none());
+        let error =
+            materialize_approved_env_names(std::slice::from_ref(&name), false)
+                .unwrap_err();
+        assert!(error.contains(crate::onboarding::messages::ENV_MISSING_ID));
+        assert!(
+            materialize_approved_env_names(&[name], true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn dry_run_skips_project_auto_save() {
         let cli = CliArgs {
             dry_run: true,
@@ -1943,5 +3365,22 @@ mod tests {
         };
 
         assert!(!should_save_global_preferences(&cli));
+    }
+
+    #[test]
+    fn machine_exit_codes_classify_backend_and_saved_grant_failures() {
+        assert_eq!(
+            error_exit_code(
+                "bwrap (bubblewrap) not found in trusted locations"
+            ),
+            crate::integration::EXIT_BACKEND_UNAVAILABLE
+        );
+        assert_eq!(
+            error_exit_code(
+                "AJ-ENV-002 approved environment variable is missing"
+            ),
+            crate::integration::EXIT_BLOCKED
+        );
+        assert_eq!(error_exit_code("ordinary configuration error"), 1);
     }
 }

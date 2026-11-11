@@ -53,6 +53,9 @@ pub fn platform_notes(config: &Config) {
     if config.kvm_enabled() {
         output::warn("--kvm has no effect on macOS");
     }
+    if config.prompt_hosts_enabled() {
+        output::warn("--prompt-hosts has no effect on macOS");
+    }
     if config.tailscale_enabled() {
         output::warn(
             "--tailscale has no effect on macOS (no socket bind; \
@@ -88,15 +91,23 @@ pub fn build(
     proxy_port: Option<u16>,
 ) -> Result<Command, String> {
     let lockdown = config.lockdown_enabled();
-    let codex_ps_shim = if !lockdown
-        && crate::command::effective_name(&config.command) == Some("codex")
-    {
+    // Profile generation is also used by --dry-run. Prepare writable
+    // storage only here, when constructing an actual launch.
+    let session_tmpdir = if !lockdown {
+        if let Some(state) = super::browser_state_dir(config) {
+            let _ = std::fs::create_dir_all(state);
+        }
+        macos_session_tmpdir()
+    } else {
+        None
+    };
+    let codex_ps_shim = if !lockdown && config.has_harness("codex") {
         Some(prepare_codex_ps_shim()?)
     } else {
         None
     };
     let profile =
-        build_profile(config, project_dir, verbose, sandbox_tty, proxy_port);
+        build_profile(config, project_dir, verbose, sandbox_tty, proxy_port)?;
     let launch = super::build_launch_command(config);
 
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -111,7 +122,7 @@ pub fn build(
     // The profile only grants RW inside the dedicated session scratch
     // dir; TMPDIR must point there or every temp operation in the
     // child is denied.
-    if !lockdown && let Some(tmpdir) = macos_session_tmpdir() {
+    if let Some(tmpdir) = session_tmpdir {
         cmd.env("TMPDIR", tmpdir);
     }
 
@@ -217,7 +228,7 @@ fn apply_child_env(
     // already choose a value through --env.
     let claude_agent_state = !config.lockdown_enabled()
         && config.agent_state_enabled()
-        && crate::command::effective_name(&config.command) == Some("claude");
+        && config.has_harness("claude");
     if claude_agent_state
         && !config.env_pass().iter().any(|entry| {
             crate::config::parse_env_entry(entry)
@@ -242,6 +253,19 @@ fn apply_child_env(
 
     cmd.envs(super::devin_child_env(config));
 
+    // Match the Linux backend: when container-engine access is explicitly
+    // enabled, point both Docker-compatible and native Podman clients at the
+    // exact socket admitted by the Seatbelt profile. This is especially
+    // important for rootless Podman and Colima, whose sockets are not at the
+    // Docker default path.
+    if docker_active(config, config.lockdown_enabled())
+        && let Some(socket) = macos_docker_socket()
+    {
+        let endpoint = format!("unix://{}", socket.display());
+        cmd.env("DOCKER_HOST", &endpoint);
+        cmd.env("CONTAINER_HOST", endpoint);
+    }
+
     // Filtered egress: force the proxy env onto the child, pointing at
     // the outer proxy's loopback TCP port. Emitted after the env_pass
     // application above: Command::env replaces earlier values, so a
@@ -250,7 +274,11 @@ fn apply_child_env(
     if config.network_mode() == crate::config::NetworkMode::Filtered
         && let Some(port) = proxy_port
     {
-        for (key, value) in crate::proxy::env_vars(port) {
+        for (key, value) in crate::proxy::env_vars(
+            port,
+            config.forward_ports(),
+            config.allow_loopback_connect_enabled(),
+        ) {
             cmd.env(key, value);
         }
     }
@@ -261,9 +289,10 @@ pub fn dry_run(
     project_dir: &Path,
     verbose: bool,
     proxy_port: Option<u16>,
-) -> String {
+) -> Result<String, String> {
     // No PTY exists for a dry run, so no terminal ioctl rule is emitted.
-    let profile = build_profile(config, project_dir, verbose, None, proxy_port);
+    let profile =
+        build_profile(config, project_dir, verbose, None, proxy_port)?;
     let launch = super::build_launch_command(config);
 
     let mut command_line = String::from("sandbox-exec -p '<profile>' -- ");
@@ -273,7 +302,7 @@ pub fn dry_run(
         command_line.push_str(&super::quote_shell_arg(arg));
     }
 
-    format_dry_run_macos(&command_line, &profile)
+    Ok(format_dry_run_macos(&command_line, &profile))
 }
 
 fn build_profile(
@@ -282,13 +311,13 @@ fn build_profile(
     verbose: bool,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> String {
+) -> Result<String, String> {
     let profile = generate_sbpl_profile_for_tty(
         config,
         project_dir,
         sandbox_tty,
         proxy_port,
-    );
+    )?;
 
     if verbose {
         output::verbose("SBPL profile:");
@@ -297,7 +326,7 @@ fn build_profile(
         }
     }
 
-    profile
+    Ok(profile)
 }
 
 fn canonicalize_or_keep(p: &Path) -> PathBuf {
@@ -353,7 +382,7 @@ fn sbpl_path(p: &Path) -> String {
 /// PTY; see [`generate_sbpl_profile_for_tty`].
 #[cfg(test)]
 fn generate_sbpl_profile(config: &Config, project_dir: &Path) -> String {
-    generate_sbpl_profile_for_tty(config, project_dir, None, None)
+    generate_sbpl_profile_for_tty(config, project_dir, None, None).unwrap()
 }
 
 /// Profile for a filtered-egress launch whose outer proxy listens on
@@ -365,6 +394,7 @@ fn generate_sbpl_profile_filtered(
     proxy_port: u16,
 ) -> String {
     generate_sbpl_profile_for_tty(config, project_dir, None, Some(proxy_port))
+        .unwrap()
 }
 
 fn generate_sbpl_profile_for_tty(
@@ -372,10 +402,15 @@ fn generate_sbpl_profile_for_tty(
     project_dir: &Path,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> String {
+) -> Result<String, String> {
     let lockdown = config.lockdown_enabled();
     let exempt = super::dotdir_exemptions(config);
     let agent_state = agent_state_paths(config);
+    let credentials = if !lockdown {
+        super::credential_ro_paths(config)
+    } else {
+        Vec::new()
+    };
     let mut deny_paths = macos_read_deny_paths(&config.hide_dotdirs, &exempt);
     if !agent_state.is_empty() {
         // Agent-state passthrough is an explicit opt-in; like the
@@ -385,6 +420,20 @@ fn generate_sbpl_profile_for_tty(
         // Explicit --deny-path/--mask entries still win: they are
         // appended below, after this retain.
         deny_paths.retain(|p| !agent_state.contains(p));
+    }
+    if !credentials.is_empty() {
+        // Credential passthrough (--aws, --kube, --gcloud,
+        // --docker-config) injects a read-only map for its own path; a
+        // built-in dotdir deny for that same path would win — SBPL is
+        // last-match-wins — and silently defeat the opt-in: ~/.aws
+        // under --aws stayed unreadable (#187). Drop the deny for
+        // exactly the granted paths, like agent-state above. A grant
+        // nested inside a still-denied dir (--docker-config's
+        // config.json under ~/.docker) is re-allowed AFTER the deny
+        // loop in push_file_read_section, which also covers the
+        // mask/explicit denies appended after this point. Lockdown
+        // keeps its denies: the injection itself is lockdown-gated.
+        deny_paths.retain(|p| !credentials.contains(p));
     }
     let mask_patterns = super::effective_mask_patterns(config, project_dir);
     deny_paths.extend(mask_patterns.clone());
@@ -396,6 +445,15 @@ fn generate_sbpl_profile_for_tty(
     deny_paths.extend(explicit_deny_paths.clone());
     let writable_paths = macos_writable_paths(project_dir, config, lockdown);
     let atomic_paths = macos_atomic_write_paths(config);
+    let resolved_read_paths = macos_read_paths(config, project_dir);
+    crate::config_store::validate_resolved_exposures(
+        writable_paths
+            .iter()
+            .chain(atomic_paths.iter())
+            .chain(resolved_read_paths.iter())
+            .map(|path| (path.as_path(), path.as_path())),
+        deny_paths.iter().map(PathBuf::as_path),
+    )?;
     // Read-only intents need explicit write denies: SBPL is
     // last-match-wins, so an `--map` or `--overlay-map` path inside the
     // project would otherwise stay writable through the project-subtree
@@ -427,15 +485,18 @@ fn generate_sbpl_profile_for_tty(
     );
     push_claude_keychain_section(&mut profile, config);
     push_codex_mach_section(&mut profile, config);
+    push_chromium_rendezvous_section(&mut profile, config);
+    push_trustd_section(&mut profile, config);
+    push_allow_pty_section(&mut profile, config);
     push_network_section(&mut profile, config, proxy_port);
     push_codex_control_socket_section(&mut profile, config);
-    let is_claude =
-        crate::command::effective_name(&config.command) == Some("claude");
+    let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
         config,
         project_dir,
         &deny_paths,
+        &credentials,
         is_claude,
     );
     push_file_write_section(
@@ -454,7 +515,7 @@ fn generate_sbpl_profile_for_tty(
         &devin_installation_paths,
     );
 
-    profile
+    Ok(profile)
 }
 
 /// Let Claude use the macOS Keychain services for its OAuth credential.
@@ -464,7 +525,7 @@ fn generate_sbpl_profile_for_tty(
 fn push_claude_keychain_section(profile: &mut String, config: &Config) {
     if config.lockdown_enabled()
         || !config.agent_state_enabled()
-        || crate::command::effective_name(&config.command) != Some("claude")
+        || !config.has_harness("claude")
     {
         return;
     }
@@ -729,9 +790,55 @@ fn push_network_section(
                     "(allow network-outbound (remote ip \"localhost:{port}\"))\n\n"
                 ));
             }
+            // --allow-loopback-listen: let the sandboxed process bind and
+            // accept on loopback while egress stays filtered, for tools that
+            // start a local server on 127.0.0.1 (issue #213). Off by default
+            // and dropped under --lockdown; scoped to localhost so it never
+            // opens a routable listener. Seatbelt shares the host network
+            // stack, so this is the host's loopback -- the opt-in the user
+            // accepts instead of --network, which would drop egress
+            // filtering entirely.
+            if config.allow_loopback_listen_enabled()
+                && !config.lockdown_enabled()
+            {
+                profile
+                    .push_str("; Loopback listen (--allow-loopback-listen)\n");
+                profile.push_str(
+                    "(allow network-bind (local ip \"localhost:*\"))\n",
+                );
+                profile.push_str(
+                    "(allow network-inbound (local ip \"localhost:*\"))\n\n",
+                );
+            }
         }
         _ => {}
     }
+    // This explicit host-loopback grant is independent of general egress.
+    // It must still work when the rest of the jail is offline.
+    if config.allow_loopback_connect_enabled() {
+        profile
+            .push_str("; Host loopback connect (--allow-loopback-connect)\n");
+        profile.push_str(
+            "(allow network-outbound (remote ip \"localhost:*\"))\n\n",
+        );
+    }
+    push_forward_ports_section(profile, config);
+}
+
+/// `--forward-port`: Seatbelt shares the host's network stack, so each
+/// forward is one outbound rule naming the port, not a relay.
+fn push_forward_ports_section(profile: &mut String, config: &Config) {
+    let ports = config.forward_ports();
+    if ports.is_empty() {
+        return;
+    }
+    profile.push_str("; Forwarded host loopback ports (--forward-port)\n");
+    for port in ports {
+        profile.push_str(&format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
+    }
+    profile.push('\n');
 }
 
 /// Codex 0.16x moved the interactive client onto a persistent app-server
@@ -745,7 +852,7 @@ fn push_network_section(
 fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
     if config.lockdown_enabled()
         || !config.agent_state_enabled()
-        || crate::command::effective_name(&config.command) != Some("codex")
+        || !config.has_harness("codex")
     {
         return;
     }
@@ -773,13 +880,71 @@ fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
     ));
 }
 
+/// `--macos-chromium`: the Chromium browser process registers a bootstrap
+/// service named `<bundle id>.MachPortRendezvousServer.<pid>` and its child
+/// processes look it up to receive their ports. Without both rules the
+/// browser dies with SIGTRAP (registration denied) or hangs (children cannot
+/// find the server). `--macos-host-ipc` does not help: it grants every
+/// lookup but no `mach-register`. Only the rendezvous names are opened;
+/// every other host service stays denied.
+fn push_chromium_rendezvous_section(profile: &mut String, config: &Config) {
+    if config.lockdown_enabled() || !config.macos_chromium_enabled() {
+        return;
+    }
+
+    let name = "(global-name-regex #\"^[A-Za-z0-9._-]+\\.\
+                MachPortRendezvousServer\\.[0-9]+$\")";
+    profile.push_str("; Chromium Mach rendezvous (--macos-chromium)\n");
+    profile.push_str(&format!("(allow mach-register {name})\n"));
+    profile.push_str(&format!("(allow mach-lookup {name})\n\n"));
+}
+
+/// `--macos-trustd`: Go's crypto/x509 and Security.framework TLS clients
+/// (e.g. `gh`) hand certificate chains to `trustd` for evaluation. With the
+/// lookup denied, verification fails with `OSStatus -26276` even though the
+/// network itself works. Only that one service is opened; the broad
+/// `--macos-host-ipc` rules stay off.
+fn push_trustd_section(profile: &mut String, config: &Config) {
+    if config.lockdown_enabled() || !config.macos_trustd_enabled() {
+        return;
+    }
+
+    profile.push_str("; macOS trust evaluation (--macos-trustd)\n");
+    profile.push_str(
+        "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n\n",
+    );
+}
+
+/// `--allow-pty`: cover the PTY slave nodes a sandboxed process allocates at
+/// runtime (`expect`, `script`, terminal multiplexers, `xcodebuild` driving
+/// an iOS Simulator), whose `/dev/ttysNNN` number is unknown when this
+/// profile is built. The scoped literal in `push_static_sections` only covers
+/// the single PTY ai-jail itself allocated; SBPL cannot scope a rule to the
+/// sandbox's own process tree, so reaching arbitrary runtime PTYs needs the
+/// blanket `^/dev/ttys[0-9]+$` regex that advisory GHSA-w976-gw52-hvx2 #4
+/// removed from the default (it also grants write/TIOCSTI on the user's other
+/// terminals). It is therefore off by default and dropped under `--lockdown`.
+/// It is still far narrower than the only previous workaround,
+/// `rw_maps = ["/dev"]`, which makes every device node writable (issue #209).
+fn push_allow_pty_section(profile: &mut String, config: &Config) {
+    if config.lockdown_enabled() || !config.allow_pty_enabled() {
+        return;
+    }
+
+    profile.push_str("; Runtime-allocated PTYs (--allow-pty)\n");
+    profile.push_str(
+        "(allow file-read* file-write* (regex #\"^/dev/ttys[0-9]+$\"))\n",
+    );
+    profile.push_str("(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))\n\n");
+}
+
 /// Codex's managed app-server initializes macOS account and notification
 /// services before it publishes its control socket. Keep these lookups
 /// limited to Codex launches; neither service is granted to arbitrary tools.
 fn push_codex_mach_section(profile: &mut String, config: &Config) {
     if config.lockdown_enabled()
         || !config.agent_state_enabled()
-        || crate::command::effective_name(&config.command) != Some("codex")
+        || !config.has_harness("codex")
     {
         return;
     }
@@ -821,6 +986,7 @@ fn push_file_read_section(
     config: &Config,
     project_dir: &Path,
     deny_paths: &[PathBuf],
+    credentials: &[PathBuf],
     is_claude: bool,
 ) {
     profile.push_str("; File reads: explicit allow-list\n");
@@ -897,6 +1063,16 @@ fn push_file_read_section(
     profile.push('\n');
     for deny_path in deny_paths {
         push_path_rule(profile, "deny", "file-read*", deny_path);
+    }
+    // Credential grants that sit inside a still-denied subtree need
+    // their allow AFTER the denies: SBPL is last-match-wins, so an
+    // earlier allow would lose. --docker-config's config.json under the
+    // denied ~/.docker is the case; full-dir grants were already
+    // retained out of the deny list (#187).
+    for path in credentials {
+        if !deny_paths.contains(path) {
+            push_path_rule(profile, "allow", "file-read*", path);
+        }
     }
     profile.push('\n');
 }
@@ -984,7 +1160,7 @@ fn push_file_write_section(
 /// the symlink would only protect the selected version, not replacement of
 /// the selector itself.
 fn devin_installation_write_denies(config: &Config) -> Vec<PathBuf> {
-    if crate::command::effective_name(&config.command) != Some("devin") {
+    if !config.has_harness("devin") {
         return Vec::new();
     }
     let Some(versions) = super::devin_installation_dir(config) else {
@@ -1115,16 +1291,40 @@ fn validated_macos_tmpdir() -> Option<PathBuf> {
     Some(trusted)
 }
 
-/// Dedicated per-session scratch directory inside Darwin's trusted
-/// per-user temp root: `<tmp>/ai-jail-<pid>`, created with mode 0700.
+/// Planned per-session scratch directory inside Darwin's trusted
+/// per-user temp root: `<tmp>/ai-jail-<pid>`. Resolving the profile's
+/// paths must not create storage during --dry-run.
 /// Allowing the whole validated root would expose every host temp
 /// file to the sandbox; the child only ever sees its own session
 /// subtree, and the child's TMPDIR is pointed at it in [`build`].
+pub(super) fn macos_session_tmpdir_path() -> Option<PathBuf> {
+    let root = validated_macos_tmpdir()?;
+    Some(root.join(format!("ai-jail-{}", std::process::id())))
+}
+
+fn application_bundle_root(path: &Path) -> Option<PathBuf> {
+    if !path.starts_with("/Applications") {
+        return None;
+    }
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        root.push(component.as_os_str());
+        if component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".app"))
+        {
+            return Some(root);
+        }
+    }
+    None
+}
+
+/// Prepare the real launch's session directory with mode 0700.
 fn macos_session_tmpdir() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = validated_macos_tmpdir()?;
-    let session = root.join(format!("ai-jail-{}", std::process::id()));
+    let session = macos_session_tmpdir_path()?;
     if std::fs::create_dir(&session).is_err() && !session.is_dir() {
         output::warn(&format!(
             "cannot create session temp dir {}; temp access disabled",
@@ -1181,70 +1381,14 @@ fn macos_read_deny_paths(
 /// when agent-state passthrough is enabled. Returns an empty list
 /// otherwise — agent state never leaks in by default.
 ///
-/// Mirrors the command-state list the Linux backend mounts so both
-/// platforms expose identical agent state. Kept local to this file
-/// because the bwrap-side list is private to that module.
 fn agent_state_paths(config: &Config) -> Vec<PathBuf> {
     if !config.agent_state_enabled() {
         return Vec::new();
     }
     let home = super::home_dir();
     let mut paths: Vec<PathBuf> = Vec::new();
-    let mut push = |rel: &str| {
-        let path = home.join(rel);
-        if super::path_exists(&path) && !paths.contains(&path) {
-            paths.push(path);
-        }
-    };
-    match crate::command::effective_name(&config.command) {
-        Some("claude") => {
-            push(".claude");
-            push(".claude.json");
-        }
-        Some("codex") => push(".codex"),
-        Some("opencode") => {
-            push(".config/opencode");
-            push(".local/share/opencode");
-        }
-        Some("crush") => {
-            push(".crush");
-            push(".config/crush");
-            push(".local/share/crush");
-        }
-        Some(name) if name.starts_with("kimi") => {
-            // kimi-cli keeps OAuth creds/config in ~/.kimi; ~/.kimi-code
-            // is a legacy alias kept for older installs (#150).
-            push(".kimi");
-            push(".kimi-code");
-        }
-        Some("gemini") => push(".gemini"),
-        Some("antigravity") => push(".gemini"),
-        Some("grok") => push(".grok"),
-        Some("jcode") => {
-            push(".jcode");
-            push(".config/jcode");
-        }
-        Some("pi") => {
-            push(".pi");
-            push(".pi-lens");
-        }
-        Some("aider") => push(".aider"),
-        Some("soulforge") => push(".soulforge"),
-        Some("omp") => push(".omp"),
-        // kiro-cli's login lives in its data dir, which on macOS is
-        // Application Support (bwrap mounts ~/.local/share/kiro-cli).
-        Some("kiro-cli") => {
-            push(".kiro");
-            push("Library/Application Support/kiro-cli");
-        }
-        // Mirrors the bwrap-side list: only ~/.prime/agent, never the
-        // whole ~/.prime (the prime compute CLI's API key lives in
-        // the sibling config.json).
-        Some("prime-agent") => push(".prime/agent"),
-        // Mirrors the bwrap-side list: Mistral Vibe's config, skills,
-        // session history, and login state all live under ~/.vibe.
-        Some("vibe") => push(".vibe"),
-        Some("devin") => {
+    for harness in config.effective_harnesses() {
+        if harness == "devin" {
             let data_root =
                 super::devin_installation_dir(config).and_then(|versions| {
                     versions.parent()?.parent().map(Path::to_path_buf)
@@ -1261,8 +1405,33 @@ fn agent_state_paths(config: &Config) -> Vec<PathBuf> {
                     paths.push(path);
                 }
             }
+        } else {
+            for state in crate::authority_inventory::resolve_harness_state(
+                harness,
+                crate::authority_inventory::LocationBasis::Home,
+                crate::authority_inventory::Platform::Macos,
+                &home,
+            ) {
+                if super::path_exists(&state.path)
+                    && !paths.contains(&state.path)
+                {
+                    paths.push(state.path);
+                }
+            }
+            // macOS uses Application Support as the data location for Kiro.
+            for state in crate::authority_inventory::resolve_harness_state(
+                harness,
+                crate::authority_inventory::LocationBasis::XdgData,
+                crate::authority_inventory::Platform::Macos,
+                &home.join("Library/Application Support"),
+            ) {
+                if super::path_exists(&state.path)
+                    && !paths.contains(&state.path)
+                {
+                    paths.push(state.path);
+                }
+            }
         }
-        _ => {}
     }
     paths
 }
@@ -1292,10 +1461,9 @@ fn macos_writable_paths(
             paths.push(p.clone());
         }
         if let Some(state) = super::browser_state_dir(config) {
-            let _ = std::fs::create_dir_all(&state);
             paths.push(state);
         }
-        if let Some(tmpdir) = macos_session_tmpdir() {
+        if let Some(tmpdir) = macos_session_tmpdir_path() {
             paths.push(tmpdir);
         }
         return paths;
@@ -1350,7 +1518,7 @@ fn macos_writable_paths(
 
     // Grant only the dedicated session scratch dir, never the whole
     // validated per-user temp root (host temp files stay invisible).
-    if let Some(tmpdir) = macos_session_tmpdir() {
+    if let Some(tmpdir) = macos_session_tmpdir_path() {
         paths.push(tmpdir);
     }
 
@@ -1372,21 +1540,31 @@ fn macos_writable_paths(
 }
 
 fn macos_atomic_write_paths(config: &Config) -> Vec<PathBuf> {
-    // ~/.claude.json is command agent state; without the agent-state
-    // opt-in the file stays host-private (the earlier
-    // --no-private-home allowance was retired with that opt-in).
     if config.lockdown_enabled() || !config.agent_state_enabled() {
         return Vec::new();
     }
-    if crate::command::effective_name(&config.command) != Some("claude") {
-        return Vec::new();
-    }
-    let claude_json = super::home_dir().join(".claude.json");
-    if claude_json.is_file() {
-        vec![claude_json]
-    } else {
-        Vec::new()
-    }
+    config
+        .effective_harnesses()
+        .into_iter()
+        .flat_map(|harness| {
+            crate::authority_inventory::resolve_harness_state(
+                harness,
+                crate::authority_inventory::LocationBasis::Home,
+                crate::authority_inventory::Platform::Macos,
+                &super::home_dir(),
+            )
+        })
+        .filter(|state| {
+            matches!(
+                state.authority.exposure,
+                crate::authority_inventory::ExposureMode::HarnessState {
+                    kind: crate::authority_inventory::StateKind::File,
+                    ..
+                }
+            ) && state.path.is_file()
+        })
+        .map(|state| state.path)
+        .collect()
 }
 
 fn macos_docker_socket() -> Option<PathBuf> {
@@ -1412,7 +1590,7 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
     // symlink. Name its canonical target explicitly so Seatbelt can resolve
     // that symlink without exposing the rest of the installation directory.
     if !config.lockdown_enabled()
-        && crate::command::effective_name(&config.command) == Some("codex")
+        && config.has_harness("codex")
         && let Ok(executable) = std::env::current_exe()
     {
         push_unique(canonicalize_or_keep(&executable));
@@ -1467,7 +1645,7 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
     // Keychain daemon performs item access and writes through its XPC API.
     if !config.lockdown_enabled()
         && config.agent_state_enabled()
-        && crate::command::effective_name(&config.command) == Some("claude")
+        && config.has_harness("claude")
     {
         let keychain_db =
             super::home_dir().join("Library/Keychains/login.keychain-db");
@@ -1537,6 +1715,7 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
         }
     }
 
+    let command_paths = super::command_paths_under(config, Path::new("/"));
     if !browser_mode && !config.lockdown_enabled() {
         for p in config.rw_maps.iter().chain(config.ro_maps.iter()) {
             if super::path_exists(p) {
@@ -1550,8 +1729,8 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
         // covers the whole filesystem rather than just $HOME — an agent
         // installed under /Applications or /nix/store needs the same
         // grant that a ~/.local/bin one does (issue #120).
-        for p in super::command_paths_under(config, Path::new("/")) {
-            push_unique(canonicalize_or_keep(&p));
+        for p in &command_paths {
+            push_unique(canonicalize_or_keep(p));
         }
         if config.ssh_enabled() {
             let ssh_dir = super::home_dir().join(".ssh");
@@ -1567,8 +1746,19 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
         }
     }
 
-    // A command under /Applications needs its bundle, but do not expose all
-    // installed applications merely because one command is launched.
+    // Native applications load libraries and resources from throughout their
+    // selected .app bundle. Grant that one bundle, never /Applications as a
+    // whole. This is required in browser mode too, where the broad command
+    // install-path discovery above is intentionally skipped.
+    for path in &command_paths {
+        if let Some(bundle) = application_bundle_root(path) {
+            push_unique(canonicalize_or_keep(&bundle));
+        }
+    }
+
+    // Keep the literal executable visible as a fallback when path discovery
+    // cannot resolve it. Resolved native applications receive their selected
+    // bundle above; neither path exposes all installed applications.
     for command in crate::command::executable_candidates(&config.command) {
         let path = PathBuf::from(command);
         if path.starts_with("/Applications") && path.exists() {
@@ -1588,7 +1778,7 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
     // Lockdown gets no temp access at all (no writes anywhere, so a
     // fresh TMPDIR would only mislead).
     if !config.lockdown_enabled()
-        && let Some(tmpdir) = macos_session_tmpdir()
+        && let Some(tmpdir) = macos_session_tmpdir_path()
     {
         push_unique(tmpdir);
     }
@@ -1675,6 +1865,117 @@ mod tests {
         };
         assert!(!docker_active(&browser, false));
         assert!(!docker_active(&enabled, true));
+    }
+
+    #[test]
+    fn aws_grant_outranks_builtin_dotdir_deny() {
+        // Regression for #187: --aws injects a read-only map for ~/.aws,
+        // but the built-in dotdir deny for .aws is emitted after the
+        // allow and SBPL is last-match-wins, so ~/.aws stayed unreadable.
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-aws-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        // macOS temp paths sit behind /var -> /private/var; the profile
+        // canonicalizes, so the expectations must too.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            aws: Some(true),
+            // main.rs injects the credential path into ro_maps before the
+            // backend builds the profile; a direct Config here must mirror
+            // that or the read allow never exists.
+            ro_maps: vec![home.join(".aws")],
+            ..Config::default()
+        };
+        let profile =
+            generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
+        let aws = home.join(".aws");
+        assert!(profile.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            aws.display()
+        )));
+        assert!(
+            !profile.contains(&format!(
+                "(deny file-read* (subpath \"{}\"))",
+                aws.display()
+            )),
+            "--aws must outrank the built-in .aws read deny"
+        );
+        // Read-only passthrough: the write deny from the injected
+        // read-only map stays.
+        assert!(profile.contains(&format!(
+            "(deny file-write* (subpath \"{}\"))",
+            aws.display()
+        )));
+
+        // Lockdown keeps its deny: the credential injection is
+        // lockdown-gated, so nothing outranks it there.
+        let lockdown = Config {
+            lockdown: Some(true),
+            ..config
+        };
+        let profile =
+            generate_sbpl_profile(&lockdown, Path::new("/tmp/test-project"));
+        assert!(profile.contains(&format!(
+            "(deny file-read* (subpath \"{}\"))",
+            aws.display()
+        )));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn docker_config_grant_inside_denied_dir_is_allowed_after_deny() {
+        // --docker-config grants only ~/.docker/config.json; the .docker
+        // dir deny stays, and the file's allow must be emitted AFTER the
+        // deny loop or it loses (last-match-wins).
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-docker-config-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".docker")).unwrap();
+        std::fs::write(home.join(".docker/config.json"), "{}\n").unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let docker = home.join(".docker");
+        let config_json = docker.join("config.json");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            docker_config: Some(true),
+            // Mirrors main.rs's ro_maps injection for the credential.
+            ro_maps: vec![config_json.clone()],
+            ..Config::default()
+        };
+        let deny =
+            format!("(deny file-read* (subpath \"{}\"))", docker.display());
+        let allow = format!(
+            "(allow file-read* (literal \"{}\"))",
+            config_json.display()
+        );
+        let profile =
+            generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
+        let (Some(deny_at), Some(allow_at)) =
+            (profile.find(&deny), profile.rfind(&allow))
+        else {
+            panic!("missing docker deny/allow in profile:\n{profile}");
+        };
+        assert!(
+            allow_at > deny_at,
+            "config.json's winning allow (its last occurrence) must follow \
+             the .docker deny; SBPL is last-match-wins"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1833,6 +2134,193 @@ mod tests {
         assert!(!profile.contains("mach-register"));
     }
 
+    fn chromium_profile(lockdown: bool) -> String {
+        let config = Config {
+            macos_chromium: Some(true),
+            lockdown: Some(lockdown),
+            ..Config::default()
+        };
+        generate_sbpl_profile(&config, Path::new("/tmp/test-project"))
+    }
+
+    #[test]
+    fn chromium_rendezvous_is_opt_in() {
+        let profile = generate_sbpl_profile(
+            &Config::default(),
+            Path::new("/tmp/test-project"),
+        );
+        assert!(!profile.contains("MachPortRendezvousServer"));
+    }
+
+    #[test]
+    fn chromium_rendezvous_grants_only_its_own_service_names() {
+        let profile = chromium_profile(false);
+        let name = "(global-name-regex #\"^[A-Za-z0-9._-]+\\.\
+                    MachPortRendezvousServer\\.[0-9]+$\")";
+        assert!(profile.contains(&format!("(allow mach-register {name})")));
+        assert!(profile.contains(&format!("(allow mach-lookup {name})")));
+        // Not a back door to the broad host-IPC rules.
+        assert!(!profile.contains("(allow mach-lookup)\n"));
+        assert!(!profile.contains("(allow mach-register)\n"));
+    }
+
+    #[test]
+    fn chromium_rendezvous_is_dropped_under_lockdown() {
+        assert!(!chromium_profile(true).contains("MachPortRendezvousServer"));
+    }
+
+    fn trustd_profile(lockdown: bool) -> String {
+        let config = Config {
+            command: vec!["gh".into()],
+            macos_trustd: Some(true),
+            lockdown: Some(lockdown),
+            ..Config::default()
+        };
+        generate_sbpl_profile(&config, Path::new("/tmp/test-project"))
+    }
+
+    #[test]
+    fn trustd_is_opt_in() {
+        let config = Config {
+            command: vec!["gh".into()],
+            ..Config::default()
+        };
+        let profile =
+            generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
+        assert!(!profile.contains("com.apple.trustd.agent"));
+    }
+
+    #[test]
+    fn trustd_grants_only_the_trustd_service() {
+        let enabled = trustd_profile(false);
+        let rule =
+            "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))";
+        assert_eq!(enabled.matches(rule).count(), 1);
+        // The grant lives in its own labelled section, so enabling it adds
+        // exactly that one rule.
+        assert!(enabled.contains(&format!(
+            "; macOS trust evaluation (--macos-trustd)\n{rule}\n"
+        )));
+        // Not a back door to the broad host-IPC rules.
+        assert!(!enabled.contains("(allow mach-lookup)\n"));
+        assert!(!enabled.contains("(allow iokit-open)"));
+        assert!(!enabled.contains("com.apple.SecurityServer"));
+    }
+
+    #[test]
+    fn trustd_is_dropped_under_lockdown() {
+        assert!(!trustd_profile(true).contains("com.apple.trustd.agent"));
+    }
+
+    #[test]
+    fn trustd_profile_compiles() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let output = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(trustd_profile(false))
+            .arg("--")
+            .arg("/usr/bin/true")
+            .output()
+            .expect("sandbox-exec should run");
+        assert!(
+            output.status.success(),
+            "profile rejected: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn allow_pty_profile(lockdown: bool) -> String {
+        let config = Config {
+            command: vec!["bash".into()],
+            allow_pty: Some(true),
+            lockdown: Some(lockdown),
+            ..Config::default()
+        };
+        generate_sbpl_profile(&config, Path::new("/tmp/test-project"))
+    }
+
+    #[test]
+    fn allow_pty_is_opt_in() {
+        // The default profile grants no blanket /dev/ttys* rule; advisory
+        // GHSA-w976-gw52-hvx2 #4 keeps that off by default.
+        let profile = generate_sbpl_profile(
+            &Config {
+                command: vec!["bash".into()],
+                ..Config::default()
+            },
+            Path::new("/tmp/test-project"),
+        );
+        assert!(!profile.contains("^/dev/ttys[0-9]+$"));
+    }
+
+    #[test]
+    fn allow_pty_grants_the_blanket_ttys_regex() {
+        let enabled = allow_pty_profile(false);
+        assert!(enabled.contains(
+            "(allow file-read* file-write* (regex #\"^/dev/ttys[0-9]+$\"))"
+        ));
+        assert!(
+            enabled
+                .contains("(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))")
+        );
+        // Both rules live in the one labelled section, so enabling the flag
+        // adds exactly that block.
+        assert!(enabled.contains(
+            "; Runtime-allocated PTYs (--allow-pty)\n\
+             (allow file-read* file-write* (regex #\"^/dev/ttys[0-9]+$\"))\n\
+             (allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))\n"
+        ));
+        // Narrow, not a blanket device grant.
+        assert!(!enabled.contains("(allow file-ioctl)\n"));
+    }
+
+    #[test]
+    fn allow_pty_is_dropped_under_lockdown() {
+        assert!(!allow_pty_profile(true).contains("^/dev/ttys[0-9]+$"));
+    }
+
+    #[test]
+    fn allow_pty_profile_compiles() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let output = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(allow_pty_profile(false))
+            .arg("--")
+            .arg("/usr/bin/true")
+            .output()
+            .expect("sandbox-exec should run");
+        assert!(
+            output.status.success(),
+            "profile rejected: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn chromium_rendezvous_profile_compiles() {
+        // A malformed regex makes sandbox-exec reject the whole profile,
+        // which would take every --macos-chromium launch down with it.
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let output = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(chromium_profile(false))
+            .arg("--")
+            .arg("/usr/bin/true")
+            .output()
+            .expect("sandbox-exec should run");
+        assert!(
+            output.status.success(),
+            "profile rejected: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn codex_agent_state_allows_only_its_control_unix_socket() {
         let fixture = agent_state_fixture_home("codex-daemon-socket");
@@ -1983,6 +2471,157 @@ mod tests {
     }
 
     #[test]
+    fn loopback_listen_is_opt_in_in_filtered_mode() {
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        // Without the opt-in, filtered mode emits no bind/inbound rule.
+        assert!(!profile.contains("(allow network-bind"));
+        assert!(!profile.contains("(allow network-inbound"));
+    }
+
+    #[test]
+    fn loopback_listen_grants_bind_and_inbound_scoped_to_localhost() {
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_loopback_listen: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        assert!(
+            profile.contains("(allow network-bind (local ip \"localhost:*\"))")
+        );
+        assert!(
+            profile
+                .contains("(allow network-inbound (local ip \"localhost:*\"))")
+        );
+        // Still scoped to loopback: no blanket bind/inbound to any address.
+        assert!(!profile.contains("(allow network-bind)\n"));
+        assert!(!profile.contains("(allow network-inbound)\n"));
+        // And egress stays filtered to the proxy, not opened up.
+        assert!(!profile.contains("(allow network-outbound)\n"));
+    }
+
+    #[test]
+    fn loopback_listen_is_dropped_under_lockdown() {
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_loopback_listen: Some(true),
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        assert!(!profile.contains("localhost:*"));
+        assert!(!profile.contains("(allow network-bind"));
+        assert!(!profile.contains("(allow network-inbound"));
+    }
+
+    #[test]
+    fn loopback_connect_is_explicit_and_scoped_to_localhost() {
+        let base = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..Config::default()
+        };
+        let without = generate_sbpl_profile_filtered(
+            &base,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        assert!(!without.contains("localhost:*"));
+
+        let config = Config {
+            allow_loopback_connect: Some(true),
+            ..base
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        assert!(
+            profile.contains(
+                "(allow network-outbound (remote ip \"localhost:*\"))"
+            )
+        );
+        assert!(!profile.contains("(allow network-outbound)\n"));
+
+        let offline = Config {
+            allow_loopback_connect: Some(true),
+            network: Some(false),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &offline,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        assert!(
+            profile.contains(
+                "(allow network-outbound (remote ip \"localhost:*\"))"
+            )
+        );
+    }
+
+    #[test]
+    fn loopback_connect_is_dropped_under_lockdown() {
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_loopback_connect: Some(true),
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        assert!(!profile.contains("localhost:*"));
+    }
+
+    #[test]
+    fn loopback_listen_profile_compiles() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_loopback_listen: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        let output = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .arg("--")
+            .arg("/usr/bin/true")
+            .output()
+            .expect("sandbox-exec should run");
+        assert!(
+            output.status.success(),
+            "profile rejected: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn sbpl_profile_filtered_egress_without_proxy_fails_closed() {
         // No started proxy -> no port to name -> no network rule at all.
         let config = Config {
@@ -2015,6 +2654,53 @@ mod tests {
         );
         assert!(!off_profile.contains("network-outbound"));
         assert!(!off_profile.contains("remote ip"));
+    }
+
+    #[test]
+    fn sbpl_profile_forward_port_allows_only_that_loopback_port() {
+        let config = Config {
+            forward_ports: vec![49374],
+            ..Config::default()
+        };
+        let profile =
+            generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
+        assert!(profile.contains(
+            "(allow network-outbound (remote ip \"localhost:49374\"))"
+        ));
+        // No blanket rule: every other port stays refused.
+        assert!(!profile.contains("(allow network-outbound)\n"));
+        assert!(!profile.contains("network-inbound"));
+        assert!(!profile.contains("network-bind"));
+
+        let without = generate_sbpl_profile(
+            &Config::default(),
+            Path::new("/tmp/test-project"),
+        );
+        assert!(!without.contains("49374"));
+    }
+
+    #[test]
+    fn sbpl_profile_forward_port_composes_with_filtered_egress_and_lockdown() {
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            forward_ports: vec![49374, 5432],
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile_filtered(
+            &config,
+            Path::new("/tmp/test-project"),
+            15919,
+        );
+        for port in [15919, 49374, 5432] {
+            assert!(
+                profile.contains(&format!(
+                    "(allow network-outbound (remote ip \"localhost:{port}\"))"
+                )),
+                "port {port}"
+            );
+        }
+        assert!(!profile.contains("(allow network-outbound)\n"));
     }
 
     #[test]
@@ -2063,8 +2749,83 @@ mod tests {
     }
 
     #[test]
+    fn build_child_env_forward_port_exempts_loopback_from_proxy() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            forward_ports: vec![49374],
+            ..Config::default()
+        };
+        let cmd = build(
+            &config,
+            Path::new("/tmp/test-project"),
+            false,
+            None,
+            Some(15919),
+        )
+        .unwrap();
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        let get = |name: &str| {
+            env.get(&std::ffi::OsStr::new(name)).copied().flatten()
+        };
+
+        let loopback = std::ffi::OsStr::new("127.0.0.1,localhost,::1");
+        assert_eq!(get("no_proxy"), Some(loopback));
+        assert_eq!(get("NO_PROXY"), Some(loopback));
+        assert_eq!(
+            get("http_proxy"),
+            Some(std::ffi::OsStr::new("http://127.0.0.1:15919"))
+        );
+    }
+
+    #[test]
+    fn build_child_env_loopback_connect_exempts_loopback_from_proxy() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_loopback_connect: Some(true),
+            ..Config::default()
+        };
+        let cmd = build(
+            &config,
+            Path::new("/tmp/test-project"),
+            false,
+            None,
+            Some(15919),
+        )
+        .unwrap();
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        let loopback = std::ffi::OsStr::new("127.0.0.1,localhost,::1");
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("no_proxy")).copied().flatten(),
+            Some(loopback)
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("NO_PROXY")).copied().flatten(),
+            Some(loopback)
+        );
+    }
+
+    #[test]
     fn build_child_env_non_filtered_has_no_proxy_env() {
         let _env = ENV_LOCK.lock().unwrap();
+        // `*_proxy` vars are on the default inherit allowlist, so a
+        // tester shell exporting them would leak into the child env.
+        // Remove them for a hermetic run (mirrors the bwrap dry-run
+        // tests `forward_port_dry_run_mounts_socket_and_forces_wrapper`
+        // and `non_filtered_dry_run_has_no_proxy_wiring`).
+        let _http_proxy = EnvVarGuard::remove("http_proxy");
+        let _https_proxy = EnvVarGuard::remove("https_proxy");
+        let _all_proxy = EnvVarGuard::remove("all_proxy");
+        let _no_proxy = EnvVarGuard::remove("no_proxy");
+        let _http_proxy_upper = EnvVarGuard::remove("HTTP_PROXY");
+        let _https_proxy_upper = EnvVarGuard::remove("HTTPS_PROXY");
+        let _all_proxy_upper = EnvVarGuard::remove("ALL_PROXY");
+        let _no_proxy_upper = EnvVarGuard::remove("NO_PROXY");
         let config = Config {
             command: vec!["bash".into()],
             no_mise: Some(true),
@@ -2076,6 +2837,42 @@ mod tests {
         let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
         assert!(!env.contains_key(std::ffi::OsStr::new("http_proxy")));
         assert!(!env.contains_key(std::ffi::OsStr::new("ALL_PROXY")));
+    }
+
+    #[test]
+    fn build_child_env_points_container_clients_at_admitted_socket() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-container-env-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("podman.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let endpoint = format!("unix://{}", socket.display());
+        let _docker_host = EnvVarGuard::set("DOCKER_HOST", &endpoint);
+        let _container_host = EnvVarGuard::remove("CONTAINER_HOST");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            no_docker: Some(false),
+            ..Config::default()
+        };
+
+        let cmd = build(&config, &root, false, None, None).unwrap();
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        let expected = std::ffi::OsStr::new(&endpoint);
+        for key in ["DOCKER_HOST", "CONTAINER_HOST"] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)).copied().flatten(),
+                Some(expected),
+                "{key}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2149,6 +2946,44 @@ mod tests {
                 .contains(&format!("{}/.ai-jail", project.display()))
         );
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn mandatory_store_deny_is_emitted_after_ancestor_allows() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!(
+                    "ai-jail-seatbelt-store-order-{}",
+                    std::process::id()
+                ));
+        let home = root.join("home");
+        let xdg = home.join(".config");
+        let store = xdg.join("ai-jail");
+        let project = root.join("project");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &xdg);
+        let config = Config {
+            rw_maps: vec![home.clone()],
+            mask_exceptions: vec![store.clone()],
+            private_home: Some(false),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        let allow = profile
+            .find(&format!("(subpath \"{}\")", home.display()))
+            .expect("ancestor allow");
+        let deny = profile
+            .rfind(&format!("(subpath \"{}\")", store.display()))
+            .expect("mandatory store deny");
+        assert!(
+            deny > allow,
+            "mandatory trusted-store deny must win by appearing later"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2337,7 +3172,7 @@ mod tests {
             ..Config::default()
         };
         let project = PathBuf::from("/tmp/test-project");
-        let output = dry_run(&config, &project, false, None);
+        let output = dry_run(&config, &project, false, None).unwrap();
         assert!(output.contains("sandbox-exec"));
         assert!(output.contains("SBPL profile"));
     }
@@ -2505,6 +3340,32 @@ mod tests {
         // exactly one architecture.
         assert!(SYSTEM_READ_PATHS.contains(&"/opt"));
         assert!(SYSTEM_READ_PATHS.contains(&"/usr"));
+    }
+
+    #[test]
+    fn application_bundle_root_selects_only_the_invoked_bundle() {
+        assert_eq!(
+            application_bundle_root(Path::new(
+                "/Applications/Firefox.app/Contents/MacOS/firefox"
+            )),
+            Some(PathBuf::from("/Applications/Firefox.app"))
+        );
+        assert_eq!(
+            application_bundle_root(Path::new(
+                "/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+            )),
+            Some(PathBuf::from("/Applications/Utilities/Terminal.app"))
+        );
+        assert_eq!(
+            application_bundle_root(Path::new("/Applications/helper/bin/run")),
+            None
+        );
+        assert_eq!(
+            application_bundle_root(Path::new(
+                "/tmp/Firefox.app/Contents/MacOS/firefox"
+            )),
+            None
+        );
     }
 
     #[test]
@@ -2850,7 +3711,8 @@ mod tests {
             &PathBuf::from("/tmp/test-project"),
             Some(&tty),
             None,
-        );
+        )
+        .unwrap();
         assert!(
             profile.contains("(allow file-ioctl (literal \"/dev/ttys003\"))")
         );
@@ -2891,7 +3753,8 @@ mod tests {
             &PathBuf::from("/tmp/test-project"),
             None,
             None,
-        );
+        )
+        .unwrap();
         assert!(!profile.contains("(allow file-ioctl (literal \"/dev/ttys"));
         assert!(
             !profile
@@ -2918,7 +3781,8 @@ mod tests {
         let pty = crate::pty::open().expect("openpty");
         let tty = pty.slave_path().expect("ptsname");
         let profile =
-            generate_sbpl_profile_for_tty(&config, &project, Some(&tty), None);
+            generate_sbpl_profile_for_tty(&config, &project, Some(&tty), None)
+                .unwrap();
 
         let output = Command::new("/usr/bin/sandbox-exec")
             .arg("-p")
@@ -3271,6 +4135,9 @@ mod tests {
             (vec!["crush"], vec![".crush"]),
             (vec!["kimi"], vec![".kimi", ".kimi-code"]),
             (vec!["gemini"], vec![".gemini"]),
+            (vec!["antigravity"], vec![".gemini"]),
+            (vec!["agy"], vec![".gemini"]),
+            (vec!["antigravity-cli"], vec![".gemini"]),
             (vec!["grok"], vec![".grok"]),
             (vec!["pi"], vec![".pi", ".pi-lens"]),
             (vec!["aider"], vec![".aider"]),
@@ -3787,9 +4654,6 @@ mod tests {
             !writable.contains(&root),
             "the whole per-user temp root must not be writable"
         );
-        use std::os::unix::fs::PermissionsExt;
-        let mode = session.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "session tmpdir must be mode 0700");
     }
 
     #[test]
@@ -3811,6 +4675,35 @@ mod tests {
             .find(|(key, _)| key == &std::ffi::OsStr::new("TMPDIR"))
             .and_then(|(_, value)| value);
         assert_eq!(tmpdir, Some(session.as_os_str()));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = session.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "session tmpdir must be mode 0700");
+    }
+
+    #[test]
+    fn build_creates_browser_profile_storage() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-browser-storage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let project = root.join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+        let config = Config {
+            command: vec!["chromium".into()],
+            browser_profile: Some("soft".into()),
+            no_mise: Some(true),
+            ..Config::default()
+        };
+        let state = super::super::browser_state_dir(&config).unwrap();
+        assert!(!state.exists());
+        build(&config, &project, false, None, None).unwrap();
+        assert!(state.is_dir(), "a real launch must prepare browser storage");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

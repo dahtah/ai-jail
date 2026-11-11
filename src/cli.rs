@@ -12,7 +12,14 @@ COMMANDS (positional):
     gemini, claude, codex, opencode, crush, soulforge, grok, pi, jcode,
     kimi, kiro-cli, devin, bash
                                             Known AI tool presets
-    status                                 Show current .ai-jail config
+    status                                 Show current effective config
+    capabilities --json                    Show the stable wrapper API
+    configure HARNESS                      Review and save project access
+    configure --harness NAME [--request-file PATH]
+                                            Review wrapper requests and access
+    forge setup PROVIDER ORIGIN OWNER/REPO [--allow-private]
+                                            Configure repository-scoped forge access
+    forge status | forge remove             Inspect or remove forge access
     Any other string                       Passed through as the command
 
 OPTIONS:
@@ -46,7 +53,7 @@ OPTIONS:
     --audio / --no-audio           Enable/disable host audio passthrough
                                    (PulseAudio/PipeWire sockets + /dev/snd;
                                    Linux only; default: off)
-    --github / --no-github         Share gh config read-only and the active
+    --github / --no-github         OPEN: share gh config read-only and the active
                                    github.com token from host gh (including
                                    keyring storage); default: off
     --aws / --no-aws               Enable/disable read-only ~/.aws mount
@@ -68,6 +75,25 @@ OPTIONS:
     --network / --no-network       Enable/disable unrestricted network access (default: off)
     --macos-host-ipc / --no-macos-host-ipc
                                     Enable/disable broad macOS host IPC compatibility (default: off)
+    --macos-chromium / --no-macos-chromium
+                                    Enable/disable Chromium's own Mach rendezvous
+                                    service on macOS, needed by headless Chromium
+                                    and Playwright (default: off)
+    --macos-trustd / --no-macos-trustd
+                                    Enable/disable only the macOS trustd service
+                                    so TLS clients like gh can verify
+                                    certificates (default: off)
+    --allow-pty / --no-allow-pty   Allow opening PTY slave nodes allocated at
+                                    runtime on macOS, for tools that spawn their
+                                    own pseudo-terminals; grants every /dev/ttys*
+                                    (default: off, macOS only)
+    --allow-loopback-listen / --no-allow-loopback-listen
+                                    Allow binding/listening on loopback while
+                                    egress stays filtered on macOS (default: off,
+                                    macOS only)
+    --allow-loopback-connect / --no-allow-loopback-connect
+                                    Allow outbound connections to every host
+                                    loopback service on macOS (OPEN; default: off)
     --x11 / --no-x11               Enable/disable X11 socket passthrough (default: off)
     --host-shm / --no-host-shm     Enable/disable host shared-memory passthrough (default: off)
     --terminal-passthrough / --no-terminal-passthrough
@@ -75,11 +101,18 @@ OPTIONS:
     --agent-state / --no-agent-state
                                     Enable/disable mounting the agent's own state
                                     dirs (~/.claude, ~/.codex, ~/.claude.json, ...;
-                                    default: on; off under --lockdown; project
-                                    .ai-jail can only disable)
+                                    fresh known-harness profiles: off until approved;
+                                    off under
+                                    --lockdown; repository policy cannot enable)
+    --harness <NAME>               Declare the effective harness explicitly
+                                   (repeatable; trusted wrapper integration)
+    --request-file <PATH>          Load a versioned wrapper request manifest
+                                   outside the project (repeatable)
+    --request <KIND=VALUE>         Add one wrapper request (repeatable)
+    --json                         Machine-readable output for status/capabilities
     --env <NAME[=VALUE]>            Pass environment variable NAME (value copied from
                                     the host) or NAME=VALUE into the sandbox
-                                    (repeatable; not persisted to .ai-jail).
+                                    (repeatable; literal values are not persisted).
                                     A literal NAME=VALUE is visible on ai-jail's
                                     own argv before launch. Use --env NAME or
                                     --env-from-file to avoid that exposure;
@@ -100,7 +133,7 @@ OPTIONS:
                                     check (default: off)
     --audit-log / --no-audit-log    Enable/disable the launch audit log at
                                     ~/.local/share/ai-jail/history.jsonl
-                                    (default: off; project .ai-jail cannot enable)
+                                    (default: off; repository policy cannot enable)
     --audit-show                   Show the local audit log and exit
     --audit-verify                 Verify the audit log's hash chain and exit
     --worktree / --no-worktree     Enable/disable linked Git worktree metadata passthrough
@@ -108,14 +141,16 @@ OPTIONS:
     --no-toolchains / --toolchains Disable/enable dev-toolchain cache
                                    persistence (rust/cargo, go, node, …;
                                    default: on; Linux)
-    --ssh / --no-ssh               Share ~/.ssh read-only + forward SSH_AUTH_SOCK (default: off)
+    --ssh / --no-ssh               OPEN: share ~/.ssh + ambient SSH agent (default: off)
+                                     Use `configure` for selected-key SSH
     --pictures / --no-pictures     Share ~/Pictures read-only (default: off)
     --browser[=PROFILE]            Use browser isolation profile (hard | soft; default hard)
     --no-browser                   Disable browser auto-detection/profile
     --save-config / --no-save-config
-                                   Enable/disable automatic .ai-jail writes (default: on)
+                                   Enable/disable external profile/constraint auto-save (default: on;
+                                   legacy security migration still runs)
     --hide-config / --no-hide-config
-                                   Mask the project .ai-jail file from the agent (default: on)
+                                   Mask the legacy .ai-jail name from the agent (default: on)
     -s, --status-bar[=STYLE]       Set status line theme (pastel | dark | light; default pastel)
                                    Pastel picks a random pastel palette per session
     --no-status-bar                Disable persistent status line
@@ -126,13 +161,25 @@ OPTIONS:
     --allow-host <HOST>            Allow CONNECT egress to HOST and its subdomains via the
                                    built-in filtered proxy (repeatable; implies filtered
                                    network mode; cannot combine with --network)
+    --prompt-hosts / --no-prompt-hosts
+                                   In filtered egress mode, ask through a desktop
+                                   notification (notify-send) before refusing a host
+                                   outside the allowlist; Allow/Deny holds for the
+                                   session, no answer refuses only that connection
+                                   (Linux only; default: off; off under --lockdown)
+    --allow-private-host <HOST>    Like --allow-host, and also permit HOST and its subdomains
+                                   to resolve to private/CGNAT addresses (repeatable; trusted
+                                   config/CLI only; loopback, link-local, and metadata stay denied)
     --forward-port <PORT>          Expose the host's 127.0.0.1:PORT on the sandbox's own
                                    loopback (repeatable; cannot combine with --network;
                                    the service behind PORT is reachable in full)
+    --publish-port <PORT>          Expose the sandbox's own 127.0.0.1:PORT on the host's
+                                   127.0.0.1:PORT (Linux; repeatable; cannot combine with
+                                   --network; every host process on loopback can reach it)
     --claude-dir <PATH>            Use PATH as Claude config dir (sets CLAUDE_CONFIG_DIR)
-    --clean                        Ignore project .ai-jail config, start fresh
+    --clean                        Ignore saved and legacy project policy, start fresh
     --dry-run                      Print the sandbox command without executing
-    --init                         Create/update .ai-jail config and exit
+    --init                         Create/update external per-project config and exit
     --bootstrap                    Generate smart permission configs for AI tools
     -v, --verbose                  Show detailed mount info
     -h, --help                     Show help
@@ -167,8 +214,14 @@ pub struct CliArgs {
     pub gcloud: Option<bool>,
     pub docker_config: Option<bool>,
     pub kvm: Option<bool>,
+    pub prompt_hosts: Option<bool>,
     pub network: Option<bool>,
     pub macos_host_ipc: Option<bool>,
+    pub macos_chromium: Option<bool>,
+    pub macos_trustd: Option<bool>,
+    pub allow_pty: Option<bool>,
+    pub allow_loopback_listen: Option<bool>,
+    pub allow_loopback_connect: Option<bool>,
     pub x11: Option<bool>,
     pub host_shm: Option<bool>,
     pub terminal_passthrough: Option<bool>,
@@ -184,9 +237,15 @@ pub struct CliArgs {
     pub status_bar_style: Option<String>,
     pub allow_tcp_ports: Vec<u16>,
     pub allow_hosts: Vec<String>,
+    pub allow_private_hosts: Vec<String>,
     pub forward_ports: Vec<u16>,
+    pub publish_ports: Vec<u16>,
     pub claude_dir: Option<PathBuf>,
     pub agent_state: Option<bool>,
+    pub harnesses: Vec<String>,
+    pub request_files: Vec<PathBuf>,
+    pub requests: Vec<String>,
+    pub json: bool,
     pub inherit_env: Option<bool>,
     pub update_check: Option<bool>,
     pub audit_log: Option<bool>,
@@ -205,13 +264,23 @@ pub struct CliArgs {
     pub bootstrap: bool,
     pub verbose: bool,
     pub status: bool,
+    pub capabilities: bool,
+    pub configure: Option<String>,
+    pub forge: Option<ForgeCommand>,
     /// Internal: apply Landlock and exec remaining command.
     /// Used as a wrapper inside the bwrap sandbox.
     pub landlock_exec: bool,
+    /// Internal: wait for the supervisor's one-byte execution gate before
+    /// replacing this process with `command`.
+    pub supervised_exec_fd: Option<i32>,
     /// Internal: run the in-sandbox proxy bridge (filtered egress),
     /// as (loopback port, outer proxy's Unix socket path). Spawned by
     /// the --landlock-exec wrapper before it restricts itself.
     pub proxy_bridge: Option<(u16, PathBuf)>,
+    /// Internal: run the in-sandbox end of a `--publish-port`, as
+    /// (sandbox loopback port, supervisor's Unix socket path). Spawned
+    /// by the --landlock-exec wrapper before it restricts itself.
+    pub publish_bridge: Option<(u16, PathBuf)>,
     /// Internal: loopback port the wrapper's proxy bridge should listen
     /// on; only valid with --landlock-exec.
     pub proxy_bridge_port: Option<u16>,
@@ -219,6 +288,18 @@ pub struct CliArgs {
     pub landlock_rw_paths: Vec<PathBuf>,
     /// Internal: opaque read-only mount destinations for Landlock.
     pub landlock_ro_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForgeCommand {
+    Setup {
+        provider: String,
+        origin: String,
+        repository: String,
+        allow_private: bool,
+    },
+    Remove,
+    Status,
 }
 
 pub fn parse() -> Result<CliArgs, String> {
@@ -369,6 +450,16 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                 }
                 args.allow_hosts.push(host.into_owned());
             }
+            Long("allow-private-host") => {
+                let val = parser.value().map_err(|e| e.to_string())?;
+                let host = val.to_string_lossy();
+                if host.is_empty() {
+                    return Err(
+                        "--allow-private-host requires a non-empty host".into(),
+                    );
+                }
+                args.allow_private_hosts.push(host.into_owned());
+            }
             Long("forward-port") => {
                 let val = parser.value().map_err(|e| e.to_string())?;
                 let port_text = val.to_string_lossy();
@@ -376,6 +467,14 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid port number: {port_text}"))?;
                 args.forward_ports.push(port);
+            }
+            Long("publish-port") => {
+                let val = parser.value().map_err(|e| e.to_string())?;
+                let port_text = val.to_string_lossy();
+                let port: u16 = port_text
+                    .parse()
+                    .map_err(|_| format!("invalid port number: {port_text}"))?;
+                args.publish_ports.push(port);
             }
             Long("claude-dir") => {
                 let val = parser.value().map_err(|e| e.to_string())?;
@@ -415,11 +514,34 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
             Long(s @ ("kvm" | "no-kvm")) => {
                 args.kvm = Some(s == "kvm");
             }
+            Long(s @ ("prompt-hosts" | "no-prompt-hosts")) => {
+                args.prompt_hosts = Some(s == "prompt-hosts");
+            }
             Long(s @ ("network" | "no-network")) => {
                 args.network = Some(s == "network");
             }
             Long(s @ ("macos-host-ipc" | "no-macos-host-ipc")) => {
                 args.macos_host_ipc = Some(s == "macos-host-ipc");
+            }
+            Long(s @ ("macos-chromium" | "no-macos-chromium")) => {
+                args.macos_chromium = Some(s == "macos-chromium");
+            }
+            Long(s @ ("macos-trustd" | "no-macos-trustd")) => {
+                args.macos_trustd = Some(s == "macos-trustd");
+            }
+            Long(s @ ("allow-pty" | "no-allow-pty")) => {
+                args.allow_pty = Some(s == "allow-pty");
+            }
+            Long(
+                s @ ("allow-loopback-listen" | "no-allow-loopback-listen"),
+            ) => {
+                args.allow_loopback_listen = Some(s == "allow-loopback-listen");
+            }
+            Long(
+                s @ ("allow-loopback-connect" | "no-allow-loopback-connect"),
+            ) => {
+                args.allow_loopback_connect =
+                    Some(s == "allow-loopback-connect");
             }
             Long(s @ ("x11" | "no-x11")) => {
                 args.x11 = Some(s == "x11");
@@ -433,6 +555,34 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
             Long(s @ ("agent-state" | "no-agent-state")) => {
                 args.agent_state = Some(s == "agent-state");
             }
+            Long("harness") => {
+                let value = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                let value = validate_harness(&value)?;
+                if !args.harnesses.contains(&value) {
+                    args.harnesses.push(value);
+                }
+            }
+            Long("request-file") => {
+                let value: PathBuf =
+                    parser.value().map_err(|e| e.to_string())?.into();
+                args.request_files.push(value);
+            }
+            Long("request") => {
+                let value = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                if !value.contains('=') {
+                    return Err("--request requires KIND=VALUE".into());
+                }
+                args.requests.push(value);
+            }
+            Long("json") => args.json = true,
             Long(s @ ("inherit-env" | "no-inherit-env")) => {
                 args.inherit_env = Some(s == "inherit-env");
             }
@@ -541,6 +691,13 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                 args.status_bar = Some(false);
             }
             Long("landlock-exec") => args.landlock_exec = true,
+            Long("supervised-exec-fd") => {
+                let value = parser.value().map_err(|e| e.to_string())?;
+                args.supervised_exec_fd =
+                    Some(value.to_string_lossy().parse().map_err(|_| {
+                        "invalid supervised execution fd".to_string()
+                    })?);
+            }
             Long("proxy-bridge") => {
                 let val = parser.value().map_err(|e| e.to_string())?;
                 let port_text = val.to_string_lossy();
@@ -550,6 +707,16 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                 let sock: PathBuf =
                     parser.value().map_err(|e| e.to_string())?.into();
                 args.proxy_bridge = Some((port, sock));
+            }
+            Long("publish-bridge") => {
+                let val = parser.value().map_err(|e| e.to_string())?;
+                let port_text = val.to_string_lossy();
+                let port: u16 = port_text.parse().map_err(|_| {
+                    format!("invalid publish bridge port: {port_text}")
+                })?;
+                let sock: PathBuf =
+                    parser.value().map_err(|e| e.to_string())?.into();
+                args.publish_bridge = Some((port, sock));
             }
             Long("proxy-bridge-port") => {
                 if !args.landlock_exec {
@@ -604,6 +771,105 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                 let s = val.to_string_lossy().into_owned();
                 if s == "status" {
                     args.status = true;
+                } else if s == "capabilities" && args.command.is_empty() {
+                    args.capabilities = true;
+                } else if s == "forge" && args.command.is_empty() {
+                    let action = parser
+                        .value()
+                        .map_err(|_| {
+                            "forge requires setup, status, or remove"
+                                .to_string()
+                        })?
+                        .to_string_lossy()
+                        .into_owned();
+                    args.forge = Some(match action.as_str() {
+                        "status" => {
+                            if parser
+                                .next()
+                                .map_err(|e| e.to_string())?
+                                .is_some()
+                            {
+                                return Err(
+                                    "forge status accepts no arguments".into(),
+                                );
+                            }
+                            ForgeCommand::Status
+                        }
+                        "remove" => {
+                            if parser
+                                .next()
+                                .map_err(|e| e.to_string())?
+                                .is_some()
+                            {
+                                return Err(
+                                    "forge remove accepts no arguments".into(),
+                                );
+                            }
+                            ForgeCommand::Remove
+                        }
+                        "setup" => {
+                            let provider = parser
+                                .value()
+                                .map_err(|_| {
+                                    "forge setup requires PROVIDER".to_string()
+                                })?
+                                .to_string_lossy()
+                                .into_owned();
+                            let origin = parser
+                                .value()
+                                .map_err(|_| {
+                                    "forge setup requires ORIGIN".to_string()
+                                })?
+                                .to_string_lossy()
+                                .into_owned();
+                            let repository = parser
+                                .value()
+                                .map_err(|_| {
+                                    "forge setup requires OWNER/REPO"
+                                        .to_string()
+                                })?
+                                .to_string_lossy()
+                                .into_owned();
+                            let mut allow_private = false;
+                            if let Some(next) =
+                                parser.next().map_err(|e| e.to_string())?
+                            {
+                                match next {
+                                    lexopt::Arg::Long("allow-private") => allow_private = true,
+                                    _ => return Err("forge setup accepts only --allow-private after OWNER/REPO".into()),
+                                }
+                            }
+                            if parser
+                                .next()
+                                .map_err(|e| e.to_string())?
+                                .is_some()
+                            {
+                                return Err(
+                                    "forge setup received too many arguments"
+                                        .into(),
+                                );
+                            }
+                            ForgeCommand::Setup {
+                                provider,
+                                origin,
+                                repository,
+                                allow_private,
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "forge requires setup, status, or remove"
+                                    .into(),
+                            );
+                        }
+                    });
+                } else if s == "configure" && args.command.is_empty() {
+                    let tail = parser
+                        .raw_args()
+                        .map_err(|e| e.to_string())?
+                        .collect::<Vec<_>>();
+                    parse_configure_tail(&mut args, tail)?;
+                    break;
                 } else {
                     args.command.push(s);
                     // Consume ALL remaining args as part of the command
@@ -638,7 +904,8 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
             || args.bootstrap
             || args.dry_run
             || args.landlock_exec
-            || args.proxy_bridge.is_some())
+            || args.proxy_bridge.is_some()
+            || args.publish_bridge.is_some())
     {
         return Err(
             "--audit-show cannot be combined with another command or action"
@@ -646,7 +913,95 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
         );
     }
 
+    if args.json && !args.status && !args.capabilities {
+        return Err("--json is only valid with status or capabilities".into());
+    }
+    if args.capabilities
+        && (!args.command.is_empty()
+            || args.status
+            || args.configure.is_some()
+            || args.forge.is_some())
+    {
+        return Err(
+            "capabilities cannot be combined with another action".into()
+        );
+    }
+
     Ok(args)
+}
+
+fn validate_harness(value: &str) -> Result<String, String> {
+    crate::command::normalize_harness_name(value)
+        .map(str::to_string)
+        .ok_or_else(|| format!("unknown harness {value:?}"))
+}
+
+fn parse_configure_tail(
+    args: &mut CliArgs,
+    tail: Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    let mut index = 0;
+    let mut positional: Option<String> = None;
+    while index < tail.len() {
+        let value = tail[index].to_string_lossy().into_owned();
+        match value.as_str() {
+            "--harness" => {
+                index += 1;
+                let harness = tail
+                    .get(index)
+                    .ok_or_else(|| "--harness requires NAME".to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                let harness = validate_harness(&harness)?;
+                if !args.harnesses.contains(&harness) {
+                    args.harnesses.push(harness);
+                }
+            }
+            "--request-file" => {
+                index += 1;
+                let path = tail.get(index).ok_or_else(|| {
+                    "--request-file requires PATH".to_string()
+                })?;
+                args.request_files.push(PathBuf::from(path));
+            }
+            "--request" => {
+                index += 1;
+                let request = tail
+                    .get(index)
+                    .ok_or_else(|| "--request requires KIND=VALUE".to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                if !request.contains('=') {
+                    return Err("--request requires KIND=VALUE".into());
+                }
+                args.requests.push(request);
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("unknown configure option: {value}"));
+            }
+            _ if positional.is_none() => {
+                positional = Some(validate_harness(&value)?);
+            }
+            _ => return Err("configure accepts one positional harness".into()),
+        }
+        index += 1;
+    }
+    if let Some(harness) = positional {
+        if !args.harnesses.is_empty() && !args.harnesses.contains(&harness) {
+            return Err(
+                "positional configure harness contradicts --harness".into()
+            );
+        }
+        if args.harnesses.is_empty() {
+            args.harnesses.push(harness);
+        }
+    }
+    let harness = args.harnesses.first().cloned().ok_or_else(|| {
+        "configure requires HARNESS or --harness NAME".to_string()
+    })?;
+    args.configure = Some(harness.clone());
+    args.command.push(harness);
+    Ok(())
 }
 
 /// Long flags that configure the sandbox itself (as opposed to the wrapped
@@ -657,6 +1012,10 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
 /// The conformance test `every_guarded_sandbox_flag_is_parseable` enforces
 /// that invariant.
 const SANDBOX_LONG_FLAGS: &[&str] = &[
+    "--harness",
+    "--request-file",
+    "--request",
+    "--json",
     "--private-home",
     "--no-private-home",
     "--lockdown",
@@ -677,10 +1036,22 @@ const SANDBOX_LONG_FLAGS: &[&str] = &[
     "--no-docker-config",
     "--kvm",
     "--no-kvm",
+    "--prompt-hosts",
+    "--no-prompt-hosts",
     "--network",
     "--no-network",
     "--macos-host-ipc",
     "--no-macos-host-ipc",
+    "--macos-chromium",
+    "--no-macos-chromium",
+    "--macos-trustd",
+    "--no-macos-trustd",
+    "--allow-pty",
+    "--no-allow-pty",
+    "--allow-loopback-listen",
+    "--no-allow-loopback-listen",
+    "--allow-loopback-connect",
+    "--no-allow-loopback-connect",
     "--no-gpu",
     "--gpu",
     "--no-docker",
@@ -711,6 +1082,7 @@ const SANDBOX_LONG_FLAGS: &[&str] = &[
     "--hide-dotdir",
     "--allow-tcp-port",
     "--allow-host",
+    "--allow-private-host",
     "--systemd-user",
     "--no-systemd-user",
     "--worktree",
@@ -727,6 +1099,7 @@ const SANDBOX_LONG_FLAGS: &[&str] = &[
     "--agent-state",
     "--no-agent-state",
     "--forward-port",
+    "--publish-port",
     "--inherit-env",
     "--no-inherit-env",
     "--update-check",
@@ -763,6 +1136,36 @@ mod tests {
 
     fn parse_test(args: &[&str]) -> Result<CliArgs, String> {
         parse_argv(args.iter().map(std::ffi::OsString::from).collect())
+    }
+
+    #[test]
+    fn every_documented_cli_option_has_a_tui_parity_classification() {
+        let parity = include_str!("../docs/CLI_TUI_PARITY.md");
+        let guidelines = include_str!("../CLAUDE.md");
+        assert!(guidelines.contains("Interface synchronization contract"));
+        assert!(guidelines.contains("CLI/config/TUI capability-parity check"));
+
+        for line in HELP.lines().filter(|line| {
+            line.starts_with("    --")
+                || (line.starts_with("    -") && line.contains(", --"))
+        }) {
+            for token in line
+                .split_whitespace()
+                .filter(|token| token.starts_with("--"))
+            {
+                let option = token
+                    .chars()
+                    .take_while(|character| {
+                        character.is_ascii_alphanumeric()
+                            || matches!(character, '-' | '_')
+                    })
+                    .collect::<String>();
+                assert!(
+                    parity.contains(&format!("`{option}`")),
+                    "{option} is in CLI help but missing from docs/CLI_TUI_PARITY.md"
+                );
+            }
+        }
     }
 
     #[test]
@@ -806,8 +1209,14 @@ mod tests {
             "gcloud",
             "docker-config",
             "kvm",
+            "prompt-hosts",
             "network",
             "macos-host-ipc",
+            "macos-chromium",
+            "macos-trustd",
+            "allow-pty",
+            "allow-loopback-listen",
+            "allow-loopback-connect",
             "gpu",
             "docker",
             "tailscale",
@@ -892,6 +1301,63 @@ mod tests {
         let args = parse_test(&["status"]).unwrap();
         assert!(args.status);
         assert!(args.command.is_empty());
+    }
+
+    #[test]
+    fn parse_configure_known_harness() {
+        let args = parse_test(&["configure", "claude"]).unwrap();
+        assert_eq!(args.configure.as_deref(), Some("claude"));
+        assert_eq!(args.command, vec!["claude"]);
+    }
+
+    #[test]
+    fn parse_forge_setup_and_private_acknowledgement() {
+        let args = parse_test(&[
+            "forge",
+            "setup",
+            "gitlab",
+            "https://gitlab.example",
+            "owner/repo",
+            "--allow-private",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.forge,
+            Some(ForgeCommand::Setup {
+                provider: "gitlab".into(),
+                origin: "https://gitlab.example".into(),
+                repository: "owner/repo".into(),
+                allow_private: true,
+            })
+        );
+        assert!(args.command.is_empty());
+    }
+
+    #[test]
+    fn parse_forge_status_and_remove() {
+        assert_eq!(
+            parse_test(&["forge", "status"]).unwrap().forge,
+            Some(ForgeCommand::Status)
+        );
+        assert_eq!(
+            parse_test(&["forge", "remove"]).unwrap().forge,
+            Some(ForgeCommand::Remove)
+        );
+        assert!(parse_test(&["forge", "status", "extra"]).is_err());
+    }
+
+    #[test]
+    fn configure_requires_one_known_harness() {
+        assert!(parse_test(&["configure"]).is_err());
+        assert!(parse_test(&["configure", "unknown"]).is_err());
+        assert!(parse_test(&["configure", "claude", "extra"]).is_err());
+    }
+
+    #[test]
+    fn separator_preserves_configure_as_a_child_command() {
+        let args = parse_test(&["--", "configure", "claude"]).unwrap();
+        assert_eq!(args.configure, None);
+        assert_eq!(args.command, vec!["configure", "claude"]);
     }
 
     // ── Flag parsing ───────────────────────────────────────────
@@ -1051,6 +1517,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_prompt_hosts() {
+        assert_eq!(parse_test(&["bash"]).unwrap().prompt_hosts, None);
+        let args = parse_test(&["--prompt-hosts", "bash"]).unwrap();
+        assert_eq!(args.prompt_hosts, Some(true));
+        let args = parse_test(&["--no-prompt-hosts", "bash"]).unwrap();
+        assert_eq!(args.prompt_hosts, Some(false));
+    }
+
+    #[test]
     fn parse_kvm() {
         let args = parse_test(&["--kvm", "bash"]).unwrap();
         assert_eq!(args.kvm, Some(true));
@@ -1104,6 +1579,70 @@ mod tests {
             parse_test(&["--macos-host-ipc", "--no-macos-host-ipc", "bash"])
                 .unwrap();
         assert_eq!(args.macos_host_ipc, Some(false));
+    }
+
+    #[test]
+    fn parse_macos_chromium_last_wins() {
+        let args =
+            parse_test(&["--no-macos-chromium", "--macos-chromium", "bash"])
+                .unwrap();
+        assert_eq!(args.macos_chromium, Some(true));
+    }
+
+    #[test]
+    fn parse_macos_trustd_last_wins() {
+        let args = parse_test(&["--no-macos-trustd", "--macos-trustd", "bash"])
+            .unwrap();
+        assert_eq!(args.macos_trustd, Some(true));
+        let args = parse_test(&["--macos-trustd", "--no-macos-trustd", "bash"])
+            .unwrap();
+        assert_eq!(args.macos_trustd, Some(false));
+    }
+
+    #[test]
+    fn parse_allow_pty_last_wins() {
+        let args =
+            parse_test(&["--no-allow-pty", "--allow-pty", "bash"]).unwrap();
+        assert_eq!(args.allow_pty, Some(true));
+        let args =
+            parse_test(&["--allow-pty", "--no-allow-pty", "bash"]).unwrap();
+        assert_eq!(args.allow_pty, Some(false));
+    }
+
+    #[test]
+    fn parse_allow_loopback_listen_last_wins() {
+        let args = parse_test(&[
+            "--no-allow-loopback-listen",
+            "--allow-loopback-listen",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(args.allow_loopback_listen, Some(true));
+        let args = parse_test(&[
+            "--allow-loopback-listen",
+            "--no-allow-loopback-listen",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(args.allow_loopback_listen, Some(false));
+    }
+
+    #[test]
+    fn parse_allow_loopback_connect_last_wins() {
+        let args = parse_test(&[
+            "--no-allow-loopback-connect",
+            "--allow-loopback-connect",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(args.allow_loopback_connect, Some(true));
+        let args = parse_test(&[
+            "--allow-loopback-connect",
+            "--no-allow-loopback-connect",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(args.allow_loopback_connect, Some(false));
     }
 
     #[test]
@@ -1766,6 +2305,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_publish_port_repeatable() {
+        let args = parse_test(&[
+            "--publish-port",
+            "4096",
+            "--publish-port",
+            "3000",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(args.publish_ports, vec![4096, 3000]);
+        assert!(args.forward_ports.is_empty());
+        assert_eq!(args.command, vec!["bash"]);
+    }
+
+    #[test]
+    fn publish_port_after_the_command_is_refused() {
+        assert!(parse_test(&["bash", "--publish-port", "4096"]).is_err());
+        assert!(parse_test(&["bash", "--", "--publish-port", "4096"]).is_ok());
+    }
+
+    #[test]
+    fn parse_publish_port_invalid() {
+        assert!(parse_test(&["--publish-port", "70000", "bash"]).is_err());
+        assert!(parse_test(&["--publish-port", "http", "bash"]).is_err());
+        assert!(parse_test(&["--publish-port"]).is_err());
+    }
+
+    #[test]
     fn parse_forward_port_invalid() {
         assert!(parse_test(&["--forward-port", "70000", "bash"]).is_err());
         assert!(parse_test(&["--forward-port", "http", "bash"]).is_err());
@@ -1857,6 +2424,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_allow_private_host_repeatable_and_guarded() {
+        let args = parse_test(&[
+            "--allow-private-host",
+            "gitlab.example.com",
+            "--allow-private-host=registry.example.com",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.allow_private_hosts,
+            vec![
+                "gitlab.example.com".to_string(),
+                "registry.example.com".to_string()
+            ]
+        );
+        assert!(parse_test(&["--allow-private-host"]).is_err());
+        assert!(
+            parse_test(&["bash", "--allow-private-host=gitlab.example.com"])
+                .unwrap_err()
+                .contains("after command")
+        );
+    }
+
+    #[test]
     fn parse_proxy_bridge_internal_mode() {
         let args = parse_test(&[
             "--proxy-bridge",
@@ -1870,6 +2461,22 @@ mod tests {
         );
         assert!(parse_test(&["--proxy-bridge", "nope", "/tmp/s"]).is_err());
         assert!(parse_test(&["--proxy-bridge", "15919"]).is_err());
+    }
+
+    #[test]
+    fn parse_publish_bridge_internal_mode() {
+        let args = parse_test(&[
+            "--publish-bridge",
+            "4096",
+            "/tmp/.ai-jail-publish.4096.sock",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.publish_bridge,
+            Some((4096, PathBuf::from("/tmp/.ai-jail-publish.4096.sock")))
+        );
+        assert!(parse_test(&["--publish-bridge", "nope", "/tmp/s"]).is_err());
+        assert!(parse_test(&["--publish-bridge", "4096"]).is_err());
     }
 
     #[test]
@@ -2128,5 +2735,61 @@ mod tests {
     fn env_flag_after_command_is_rejected() {
         let error = parse_test(&["claude", "--env", "SECRET"]).unwrap_err();
         assert!(error.contains("flag --env after command"));
+    }
+
+    #[test]
+    fn parses_wrapper_contract_flags_before_separator() {
+        let args = parse_test(&[
+            "--harness",
+            "claude",
+            "--harness",
+            "codex",
+            "--request-file",
+            "/tmp/requests.json",
+            "--request",
+            "env=AI_MEMORY_SERVER_URL",
+            "--",
+            "ai-memory",
+            "run",
+            "--some-future-flag",
+            "x",
+            "claude",
+        ])
+        .unwrap();
+        assert_eq!(args.harnesses, vec!["claude", "codex"]);
+        assert_eq!(
+            args.request_files,
+            vec![PathBuf::from("/tmp/requests.json")]
+        );
+        assert_eq!(args.requests, vec!["env=AI_MEMORY_SERVER_URL"]);
+        assert_eq!(args.command.first().map(String::as_str), Some("ai-memory"));
+    }
+
+    #[test]
+    fn configure_accepts_harness_and_request_file_options() {
+        let args = parse_test(&[
+            "configure",
+            "--harness",
+            "claude",
+            "--request-file",
+            "/tmp/requests.json",
+        ])
+        .unwrap();
+        assert_eq!(args.configure.as_deref(), Some("claude"));
+        assert_eq!(args.harnesses, vec!["claude"]);
+        assert_eq!(
+            args.request_files,
+            vec![PathBuf::from("/tmp/requests.json")]
+        );
+    }
+
+    #[test]
+    fn parses_machine_readable_status_and_capabilities() {
+        let status =
+            parse_test(&["status", "--json", "--harness", "claude"]).unwrap();
+        assert!(status.status && status.json);
+        assert_eq!(status.harnesses, vec!["claude"]);
+        let capabilities = parse_test(&["capabilities", "--json"]).unwrap();
+        assert!(capabilities.capabilities && capabilities.json);
     }
 }
