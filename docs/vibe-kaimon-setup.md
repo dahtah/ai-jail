@@ -273,6 +273,7 @@ What it does *not* give you:
 
 | Symptom | Cause / fix |
 |---|---|
+| `✗ Refusing trusted config store inside project: ~/.config/ai-jail` | You launched from a directory that *contains* the ai-jail config store — usually `$HOME` itself. ai-jail v3 refuses project directories containing the trusted store, because the project is mounted read-write into the sandbox and the store would become writable by sandboxed code. `cd` into the actual project directory and run `aivibe` from there; or set `XDG_CONFIG_HOME` to a directory outside the project before launching. `aivibe` detects this case up front and prints an explanation. |
 | `bwrap: loopback: Failed RTM_NEWADDR` | AppArmor userns restriction — see setup step 1. |
 | `ModuleNotFoundError: No module named 'vibe'` | Old ai-jail binding only the venv `bin/`; fixed upstream (venv-root bind), or pass `--map ~/.local/share/uv/tools/mistral-vibe` manually. |
 | ZMQ `ProcessSignaled(6)` during Kaimon start | Cold precompile inside the jail (seccomp blocks `getifaddrs`, libzmq aborts). Warm the depot: setup step 4, or `aivibe --with-kaimon` without `--skip-warm`. |

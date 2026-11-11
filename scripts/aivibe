@@ -84,6 +84,26 @@ done
 
 command -v "$AI_JAIL_BIN" >/dev/null 2>&1 || die "ai-jail not found ($AI_JAIL_BIN)"
 
+# ai-jail v3 keeps its trusted policy store at $XDG_CONFIG_HOME/ai-jail and
+# refuses to launch when that store lies inside the project directory (the
+# cwd): the project is mounted read-write into the sandbox, so a store inside
+# it would be writable by sandboxed code. That hits anyone launching from
+# $HOME. Fail early with an explanation instead of ai-jail's raw refusal.
+PROJ="$(cd "$PWD" && pwd -P)"
+STORE_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/ai-jail"
+if [ -e "$STORE_ROOT" ]; then
+    STORE_ROOT="$(cd "$STORE_ROOT" && pwd -P)"
+fi
+case "$STORE_ROOT" in
+    "$PROJ"|"$PROJ"/*)
+        die "the ai-jail trusted config store ($STORE_ROOT) is inside the project
+     directory ($PROJ), and ai-jail refuses to run in that case (the project is
+     mounted read-write into the sandbox, so the store would be writable by
+     sandboxed code). Run aivibe from a project subdirectory instead of $HOME,
+     or set XDG_CONFIG_HOME to a directory outside the project first."
+        ;;
+esac
+
 # ---- host-side discovery ----------------------------------------------------
 
 # Walk the symlink chain manually (NOT readlink -f): canonicalization can
