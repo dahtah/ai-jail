@@ -140,9 +140,11 @@ toolchains feature — keep toolchains enabled). It is disposable:
 ## The launcher
 
 ```
-scripts/aivibe [--with-kaimon] [--kaimon-port N] [--no-keyring] [--session-bus]
-               [--skip-warm] [--no-sandbox-notice] [--ai-jail PATH] [--dry-run]
-               [--] [vibe args...]
+scripts/aivibe [--with-kaimon | --with-julia] [--kaimon-port N]
+               [--kaimon-wait SECONDS] [--monitor-repl]
+               [--no-keyring] [--session-bus] [--skip-warm]
+               [--no-terminal-passthrough] [--no-sandbox-notice]
+               [--ai-jail PATH] [--dry-run] [--] [vibe args...]
 ```
 
 - Plain mode (default): vibe runs jailed with the project directory as
@@ -153,12 +155,64 @@ scripts/aivibe [--with-kaimon] [--kaimon-port N] [--no-keyring] [--session-bus]
   when vibe exits. Your shared `~/.julia` is mounted read-only and the
   jail depot is used for all writes.
 
+  That wait is the one place this setup can look broken: **Kaimon writes
+  nothing until it is about to listen**, and loading it in-jail takes
+  20-40 s on an idle machine — more under load. A short wait therefore
+  looks exactly like a crash ("failed to start", empty log). `aivibe`
+  waits `--kaimon-wait` seconds (default 180) and prints a progress line
+  every 15 s, so silence is now distinguishable from a hang.
+- `--with-julia`: no Kaimon, no MCP server, no port. vibe runs directly
+  (so ai-jail's direct-terminal handling still keys off its name) with
+  `~/.julia` and `~/.juliaup` read-only, the jail depot as
+  `JULIA_DEPOT_PATH`, and the version-pinned Julia `bin/` prepended to
+  `PATH` — the agent simply runs `julia` in the project environment.
+
+The two Julia modes are mutually exclusive; `--with-kaimon` already
+mounts Julia.
+
+### Direct Julia, without Kaimon
+
+Use this when the project does not need Kaimon's REPL sessions (no
+long-lived evaluated state, no gate mirroring) and you only want the
+`julia` the agent invokes to be sandboxed:
+
+```bash
+aivibe --with-julia                        # Pkg egress via the filtered proxy
+aivibe --with-julia -- -p 'run the test suite'
+```
+
+Differences from `--with-kaimon`, and why:
+
+- **Filtered egress instead of `--network`.** No in-jail MCP endpoint is
+  needed, so the sandbox stays in its own network namespace. `aivibe`
+  adds `pkg.julialang.org` and `julialang-s3.julialang.org` to the
+  allowlist, because ai-jail's default registry list
+  (`TOOLCHAIN_REGISTRY_HOSTS`) has no Julia entries and `Pkg` downloads
+  honor the proxy but only for allowlisted hosts.
+- **The depot split still applies.** `~/.julia` and `~/.juliaup` are
+  read-only; `JULIA_DEPOT_PATH` puts the jail-owned depot first, so
+  `Pkg.add` and precompilation write only under `~/.cache/julia-jail`.
+- **Precompilation caveat is unchanged.** A package that precompiles
+  for the first time *inside* the jail can abort (ZMQ: libzmq dies when
+  `getifaddrs` returns EPERM). Warm it on the host first:
+
+  ```bash
+  JULIA_DEPOT_PATH=~/.local/share/ai-jail/cache/xdg/julia-jail:~/.julia \
+    julia --startup-file=no --project=<project> -e 'using Pkg; Pkg.instantiate()'
+  ```
+
 ### Network posture notes
 
 - **Plain mode** uses ai-jail's default filtered egress
   (`--allow-host api.mistral.ai` is added explicitly so stock ai-jail
   versions, which don't know vibe as an API agent, still allow the
   model API).
+- **`--with-julia`** also stays on filtered egress and adds Julia's
+  package hosts (`pkg.julialang.org`, `julialang-s3.julialang.org`) to
+  the allowlist: ai-jail's built-in registry list has no Julia entries,
+  and `Pkg` honors the proxy only for allowlisted hosts. If a project
+  pulls git dependencies from other hosts, add them with `--allow-host`
+  via ai-jail's config rather than switching to `--network`.
 - **`--with-kaimon` implies `--network`.** This is currently required
   for two reasons:
   1. ai-jail's filtered-egress proxy forces `http_proxy` with an empty
@@ -279,8 +333,10 @@ What it does *not* give you:
 | `bwrap: loopback: Failed RTM_NEWADDR` | AppArmor userns restriction — see setup step 1. |
 | `ModuleNotFoundError: No module named 'vibe'` | Old ai-jail binding only the venv `bin/`; fixed upstream (venv-root bind), or pass `--map ~/.local/share/uv/tools/mistral-vibe` manually. |
 | ZMQ `ProcessSignaled(6)` during Kaimon start | Cold precompile inside the jail (seccomp blocks `getifaddrs`, libzmq aborts). Warm the depot: setup step 4, or `aivibe --with-kaimon` without `--skip-warm`. |
-| Kaimon `SERVER FAILED` / port never opens / "jailed Kaimon failed to start" | On failure `aivibe` copies the jail log to `.aivibe-kaimon-error-<pid>.log` in the project directory (host-visible; `/tmp` is a tmpfs inside the jail and the PTY proxy can garble the on-screen tail). Read that file. Most often: a stale host Kaimon owning the port, or a cold jail depot forcing an in-jail precompile (libzmq aborts on `getifaddrs` EPERM) — rerun without `--skip-warm` so the depot is warmed on the host first. In-jail startup can take over a minute; the readiness wait is 120s. |
-| `julia: not found` inside the jail | juliaup's launcher symlinks may hardcode a home spelling that does not exist inside the sandbox (hosts with two paths to `$HOME`). The launcher sidesteps this by invoking the version-pinned binary under `~/.julia/juliaup/julia-*/bin/julia` directly. |
+| Kaimon `SERVER FAILED` / port never opens / "jailed Kaimon failed to start" | On failure `aivibe` writes a report to `.aivibe-kaimon-error-<pid>.log` in the project directory (host-visible; `/tmp` is a tmpfs inside the jail and the PTY proxy can garble the on-screen tail). Its header carries the diagnosis — julia path and version, port, seconds waited, the process `state` (`R`/`S` = still running, `T` = stopped by job control, `D` = uninterruptible I/O, `Z`/`gone` = it died), its exit status, log size, and a `likely:` line — followed by the full Kaimon log. A **zero-byte log is normal mid-startup**: Kaimon prints nothing until it is about to listen, so `state: R/S` + `log bytes: 0` means "still loading, give it more time" (`--kaimon-wait`), while `state: gone` + `log bytes: 0` means it exited before writing anything (usual cause: the port was already bound in the jail, which Kaimon reports only in its own log). A zero-byte log with a *long* silence that never ends points at a cold precompile or a depot lock — rerun without `--skip-warm`. |
+| `aivibe: port 2828 is already in use` immediately after a previous `aivibe --with-kaimon` | `--with-kaimon` shares the host network namespace, so a returning run must not leave its listener behind. `aivibe` now kills *and waits for* the jailed julia before exiting, which closes that window; the check can still trip on a real host Kaimon, or on a jailed Kaimon that is refusing to die (`kill -0` the pid in the report). Stop the host Kaimon or pass `--kaimon-port`. |
+| `julia: not found` inside the jail | juliaup's launcher symlinks may hardcode a home spelling that does not exist inside the sandbox (hosts with two paths to `$HOME`). The launcher sidesteps this by invoking the version-pinned binary under `~/.julia/juliaup/julia-*/bin/julia` directly. `--with-julia` maps `~/.juliaup` and prepends that same pinned `bin/` to `PATH`, so `julia` resolves either way. |
+| `MCP server 'kaimon' failed to connect: mcp_transport_failed` in `--with-julia` | Expected: `~/.vibe/config.toml` still lists the Kaimon and nelson MCP servers, and this mode starts no Kaimon. Harmless (the session continues); remove or comment those entries if the warning is noise you care about. |
 | `start_session` refuses a project | Add the project to `~/.config/kaimon/projects.json` (TUI Config tab). |
 | jailed vibe cannot reach jailed Kaimon | You are in filtered-egress mode; localhost HTTP goes through ai-jail's CONNECT bridge. Use `--with-kaimon` (implies `--network`) or fix ai-jail's `no_proxy` handling. |
 | Kaimon updates broke the warm cache | Re-warm the jail depot (setup step 4). |

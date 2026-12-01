@@ -6,9 +6,17 @@
 # reasoning behind the mount/env choices.
 #
 # Usage:
-#   aivibe [--with-kaimon] [--kaimon-port N] [--monitor-repl] [--no-keyring]
+#   aivibe [--with-kaimon | --with-julia] [--kaimon-port N]
+#          [--kaimon-wait SECONDS] [--monitor-repl] [--no-keyring]
 #          [--session-bus] [--skip-warm] [--no-terminal-passthrough]
 #          [--no-sandbox-notice] [--ai-jail PATH] [--dry-run] [--] [vibe args...]
+#
+# Two Julia modes, mutually exclusive:
+#   --with-kaimon   a jailed Kaimon MCP server alongside vibe, plus its gate
+#                   REPL sessions (needs --network; see the port note below)
+#   --with-julia    no Kaimon: the agent runs `julia` itself, in the project
+#                   environment, against the read-only shared ~/.julia and the
+#                   jail-owned depot (filtered egress).
 #
 # The Mistral API key is resolved in this order and passed into the
 # sandbox as MISTRAL_API_KEY:
@@ -27,6 +35,7 @@
 # Examples:
 #   aivibe                          # jailed vibe, filtered egress
 #   aivibe --with-kaimon            # + jailed Kaimon + Julia REPL sessions
+#   aivibe --with-julia             # no Kaimon; the agent runs julia directly
 #   aivibe --with-kaimon --monitor-repl   # + a monitor REPL in a second
 #                                         # terminal window (mirrors agent
 #                                         # activity; stays inside the jail)
@@ -37,7 +46,9 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    # Print the leading comment block, stopping at the first non-comment
+    # line, so the header can grow without a line-number range to maintain.
+    sed -n '2,/^[^#]/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -49,7 +60,9 @@ die() {
 # ---- defaults ---------------------------------------------------------------
 
 KAIMON_PORT=2828
+KAIMON_WAIT=180
 WITH_KAIMON=0
+WITH_JULIA=0
 MONITOR_REPL=0
 NO_KEYRING=0
 SESSION_BUS=0
@@ -65,7 +78,9 @@ VIBE_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --with-kaimon) WITH_KAIMON=1 ;;
+        --with-julia) WITH_JULIA=1 ;;
         --kaimon-port) [ $# -ge 2 ] || die "--kaimon-port needs a value"; KAIMON_PORT=$2; shift ;;
+        --kaimon-wait) [ $# -ge 2 ] || die "--kaimon-wait needs a value"; KAIMON_WAIT=$2; shift ;;
         --monitor-repl) MONITOR_REPL=1 ;;
         --no-keyring) NO_KEYRING=1 ;;
         --no-terminal-passthrough) NO_TERMPASS=1 ;;
@@ -140,10 +155,24 @@ find_julia() {
     ls -d "$HOME"/.julia/juliaup/julia-*/bin/julia 2>/dev/null | sort -V | tail -1
 }
 
+if [ "$WITH_KAIMON" -eq 1 ] && [ "$WITH_JULIA" -eq 1 ]; then
+    die "--with-kaimon and --with-julia are mutually exclusive (--with-kaimon already mounts julia)"
+fi
+
 if [ "$WITH_KAIMON" -eq 1 ]; then
     JULIA_BIN="$(find_julia)"
     [ -n "$JULIA_BIN" ] || die "no julia found under ~/.julia/juliaup (required with --with-kaimon)"
     [ -d "$HOME/.julia/environments/apps/Kaimon" ] || die "Kaimon app environment not found (~/.julia/environments/apps/Kaimon)"
+    case $KAIMON_WAIT in
+        ''|*[!0-9]*) die "--kaimon-wait needs a whole number of seconds (got '$KAIMON_WAIT')" ;;
+    esac
+    [ "$KAIMON_WAIT" -ge 10 ] || die "--kaimon-wait must be at least 10 seconds"
+fi
+
+if [ "$WITH_JULIA" -eq 1 ]; then
+    JULIA_BIN="$(find_julia)"
+    [ -n "$JULIA_BIN" ] || die "no julia found under ~/.julia/juliaup (required with --with-julia)"
+    [ -d "$HOME/.juliaup" ] || die "juliaup not found (~/.juliaup; required with --with-julia)"
 fi
 
 # The jail-owned Julia depot. Inside the sandbox this is
@@ -358,6 +387,14 @@ else
     # Stock ai-jail does not know vibe as an API agent, so its default
     # filtered egress does not cover the model API host.
     JAIL_ARGS+=(--allow-host api.mistral.ai)
+    if [ "$WITH_JULIA" -eq 1 ]; then
+        # Pkg downloads honor the filtered-egress proxy, but only for
+        # allowlisted hosts; ai-jail's default registry list has no Julia
+        # entries. pkg.julialang.org serves the registry and packages,
+        # julialang-s3.julialang.org the artifacts.
+        JAIL_ARGS+=(--allow-host pkg.julialang.org)
+        JAIL_ARGS+=(--allow-host julialang-s3.julialang.org)
+    fi
 fi
 [ "$SESSION_BUS" -eq 1 ] && JAIL_ARGS+=(--systemd-user)
 
@@ -374,6 +411,18 @@ JAIL_ARGS+=(--env "AIVIBE_VIBE=$VIBE_REAL")
 if [ "$WITH_KAIMON" -eq 1 ]; then
     JAIL_ARGS+=(--map "$HOME/.julia" --rw-map "$HOME/.config/kaimon")
     JAIL_ARGS+=(--env "AIVIBE_KAIMON_PORT=$KAIMON_PORT")
+    JAIL_ARGS+=(--env "AIVIBE_KAIMON_WAIT=$KAIMON_WAIT")
+elif [ "$WITH_JULIA" -eq 1 ]; then
+    # Direct Julia, no Kaimon. The shared depot (which holds the juliaup
+    # install and its packages) stays read-only so sandboxed code cannot
+    # plant a package or swap the binary you later run outside; all writes
+    # land in the jail-owned depot. ~/.juliaup is mapped so the launcher
+    # behind `julia` resolves, and the version-pinned binary directory is
+    # prepended to PATH so the agent does not depend on juliaup's own
+    # resolution inside the jail.
+    JAIL_ARGS+=(--map "$HOME/.julia" --map "$HOME/.juliaup")
+    JAIL_ARGS+=(--env "JULIA_DEPOT_PATH=$HOME/.cache/julia-jail:$HOME/.julia")
+    JAIL_ARGS+=(--env "PATH=$(dirname "$JULIA_BIN"):$PATH")
 fi
 if [ "$MONITOR_REPL" -eq 1 ]; then
     JAIL_ARGS+=(--env "AIVIBE_MON_NAME=$MON_NAME")
@@ -396,6 +445,9 @@ if [ "$SANDBOX_NOTICE" -eq 1 ]; then
     if [ "$WITH_KAIMON" -eq 1 ]; then
         NOTICE_NET="- **Network**: full host network (\`--network\`; required so the jailed Kaimon MCP server on 127.0.0.1:$KAIMON_PORT is reachable)."
         NOTICE_MOUNTS_K="- \`~/.julia\` (read-only shared depot) and \`~/.config/kaimon\` (read-write), plus the jail-owned Julia depot at \`~/.cache/julia-jail\`."
+    elif [ "$WITH_JULIA" -eq 1 ]; then
+        NOTICE_NET="- **Network**: filtered egress through ai-jail's CONNECT proxy only; the allowlist covers api.mistral.ai and Julia's package hosts (pkg.julialang.org, julialang-s3.julialang.org), so \`Pkg\` downloads work. No other outbound sockets."
+        NOTICE_MOUNTS_K="- \`~/.julia\` and \`~/.juliaup\` (read-only), plus the jail-owned Julia depot at \`~/.cache/julia-jail\`, which is \`JULIA_DEPOT_PATH\` — \`julia\` is on PATH, but anything you \`Pkg.add\` lands in that disposable depot, not in the host's ~/.julia."
     else
         NOTICE_NET="- **Network**: filtered egress through ai-jail's CONNECT proxy only; reachable hosts are the allowlist (api.mistral.ai plus the package registries). No other outbound sockets."
         NOTICE_MOUNTS_K=""
@@ -450,11 +502,40 @@ if [ -n "${AIVIBE_KAIMON_PORT:-}" ]; then
     JULIA=$(ls -d "$HOME"/.julia/juliaup/julia-*/bin/julia 2>/dev/null | sort -V | tail -1)
     export JULIA_DEPOT_PATH="$HOME/.cache/julia-jail:$HOME/.julia"
     export JULIA_LOAD_PATH="$HOME/.julia/environments/apps/Kaimon"
+    # The depot split only works when ai-jail's toolchain cache is mapped:
+    # ~/.cache must resolve to the host's cache/xdg, which is where the warm
+    # depot lives. Without the map (project profile without the toolchain
+    # grant, or onboarding not approved yet) ~/.cache/julia-jail is a fresh
+    # tmpfs dir and every run precompiles Kaimon in-jail — slow, and the
+    # ZMQ/libzmq path aborts on getifaddrs EPERM when it has to compile cold.
+    if [ ! -d "$HOME/.cache/julia-jail/compiled" ]; then
+        echo "aivibe: warning: the jail Julia depot is not mapped inside this jail" >&2
+        echo "aivibe: Kaimon will precompile from scratch on every run (slow; the ZMQ path can abort)." >&2
+        echo "aivibe: enable the toolchain cache for this project (ai-jail onboarding, or --toolchains)" >&2
+        echo "aivibe: so ~/.cache maps to the host's cache/xdg store and the warm depot is used." >&2
+    fi
     LOG="/tmp/kaimon-jail-$$.log"
     KP=""
     MON_SOCK=""
+    START=$(date +%s)
+    # Reap julia and wait for it to release the listening socket. The jail
+    # shares the host network namespace, so returning while the listener
+    # still exists makes the NEXT aivibe run's port pre-check fire on our
+    # own Kaimon ("port already in use") and refuse to start.
+    REAP_RC=""
+    reap() {
+        local p=$1 i
+        kill "$p" 2>/dev/null
+        for i in $(seq 1 10); do
+            kill -0 "$p" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -9 "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+        REAP_RC=$?
+    }
     cleanup() {
-        [ -n "$KP" ] && kill "$KP" 2>/dev/null
+        [ -n "$KP" ] && reap "$KP"
         if [ -n "$MON_SOCK" ]; then
             tmux -S "$MON_SOCK" kill-server 2>/dev/null
             rm -f "$MON_SOCK"
@@ -462,32 +543,93 @@ if [ -n "${AIVIBE_KAIMON_PORT:-}" ]; then
     }
     trap 'cleanup; exit 130' INT TERM
     trap cleanup EXIT
+    # </dev/null: a background julia that reads the terminal would be
+    # stopped by job control (SIGTTIN) and then sit there silently until the
+    # readiness wait expired with an empty log.
     "$JULIA" --startup-file=no --threads=auto,2 --gcthreads=1 \
-        -m Kaimon --headless --port "$AIVIBE_KAIMON_PORT" >"$LOG" 2>&1 &
+        -m Kaimon --headless --port "$AIVIBE_KAIMON_PORT" \
+        </dev/null >"$LOG" 2>&1 &
     KP=$!
     ready=""
-    # In-jail startup (julia + Kaimon + ZMQ load) can take well over a minute;
-    # give it two minutes before declaring failure.
-    for _ in $(seq 1 120); do
+    # In-jail startup (julia + Kaimon + ZMQ load) is CPU-bound and varies a
+    # lot: 20s on an idle machine, well over a minute under load. It also
+    # writes nothing until it is about to listen, so silence is not failure —
+    # report progress instead of leaving the user (and the failure report)
+    # to guess.
+    WAIT="${AIVIBE_KAIMON_WAIT:-180}"
+    n=0
+    while [ "$n" -lt "$WAIT" ]; do
+        n=$((n + 1))
         if (exec 3<>"/dev/tcp/127.0.0.1/$AIVIBE_KAIMON_PORT") 2>/dev/null; then
             ready=1
             break
         fi
         kill -0 "$KP" 2>/dev/null || break
+        if [ $((n % 15)) -eq 0 ]; then
+            ST=$(cut -d' ' -f3 "/proc/$KP/stat" 2>/dev/null)
+            echo "aivibe: still waiting for jailed Kaimon (${n}s/${WAIT}s, julia state ${ST:-gone}, log $(wc -c 2>/dev/null <"$LOG" | tr -d ' ')B)" >&2
+        fi
         sleep 1
     done
     if [ -z "$ready" ]; then
+        ELAPSED=$(( $(date +%s) - START ))
+        # Diagnose before reaping: the process state separates a crash
+        # (gone/zombie) from a silent hang (T = stopped by job control,
+        # D = uninterruptible I/O wait). Without it every cause looks the
+        # same: an empty log and a 120s wait.
+        PSTATE="gone"
+        [ -r "/proc/$KP/stat" ] && PSTATE=$(cut -d' ' -f3 "/proc/$KP/stat" 2>/dev/null) || PSTATE="gone"
+        [ -n "$PSTATE" ] || PSTATE="gone"
+        LOGSZ=$(wc -c 2>/dev/null <"$LOG" | tr -d ' ')
+        [ -n "$LOGSZ" ] || LOGSZ=0
+        if [ "$PSTATE" = "Z" ] || [ "$PSTATE" = "gone" ]; then
+            wait "$KP" 2>/dev/null
+            JRC=$?
+        else
+            reap "$KP"
+            JRC=$REAP_RC
+        fi
+        JV="<julia not found>"
+        [ -n "$JULIA" ] && JV=$("$JULIA" --version 2>&1 | head -1)
+        HINT=""
+        case $PSTATE in
+            T) HINT="the process was stopped (SIGTTIN/SIGSTOP) before it could run" ;;
+            D) HINT="the process was stuck in an uninterruptible syscall" ;;
+            gone|Z)
+                if [ "$LOGSZ" -eq 0 ]; then
+                    HINT="julia exited without writing anything: check the julia binary, and whether port $AIVIBE_KAIMON_PORT was already bound (Kaimon exits silently when it cannot bind)"
+                else
+                    HINT="julia exited after writing output; see the log below"
+                fi ;;
+            *)
+                if [ "$LOGSZ" -eq 0 ]; then
+                    HINT="still running when the wait expired with no output at all — that is normal mid-startup (in-jail Kaimon prints nothing until it is about to listen, and needs 20-40s); raise --kaimon-wait. If it stays silent for minutes, suspect a cold precompile or a depot lock (warm the depot on the host)"
+                fi ;;
+        esac
         # /tmp is a tmpfs inside the jail: the log vanishes at teardown and
-        # the PTY proxy can garble the tail on exit. Persist it into the
-        # project dir (read-write, shared with the host) and reset the
-        # terminal (julia/kaimon may have left it corrupted).
+        # the PTY proxy can garble the tail on exit. Persist a report with
+        # the diagnosis into the project dir (read-write, shared with the
+        # host) and reset the terminal (julia/kaimon may have corrupted it).
         FAILLOG="$PWD/.aivibe-kaimon-error-$$.log"
-        cp "$LOG" "$FAILLOG" 2>/dev/null
+        {
+            echo "aivibe: jailed Kaimon did not become ready"
+            echo "  julia:     ${JULIA:-<not found>}"
+            echo "  version:   $JV"
+            echo "  port:      $AIVIBE_KAIMON_PORT"
+            echo "  waited:    ${ELAPSED}s"
+            echo "  state:     $PSTATE"
+            echo "  exit:      $JRC"
+            echo "  log bytes: $LOGSZ"
+            echo "  depot:     $JULIA_DEPOT_PATH"
+            [ -z "$HINT" ] || echo "  likely:    $HINT"
+            echo "--- kaimon log (in-jail /tmp, copied here) ---"
+            cat "$LOG" 2>/dev/null
+        } >"$FAILLOG" 2>/dev/null
         printf '\033[0m\033[?25h\033[?1049l' >&2
-        echo "aivibe: jailed Kaimon failed to start; last log lines:" >&2
-        tail -5 "$LOG" >&2
+        echo "aivibe: jailed Kaimon failed to start (state=$PSTATE exit=$JRC log=${LOGSZ}B after ${ELAPSED}s)" >&2
+        [ -z "$HINT" ] || echo "aivibe: likely cause: $HINT" >&2
+        [ "$LOGSZ" -eq 0 ] || tail -5 "$LOG" >&2
         echo "aivibe: full log saved on the host at: $FAILLOG" >&2
-        cleanup
         exit 1
     fi
     echo "aivibe: jailed Kaimon listening on 127.0.0.1:$AIVIBE_KAIMON_PORT (log: $LOG)"
